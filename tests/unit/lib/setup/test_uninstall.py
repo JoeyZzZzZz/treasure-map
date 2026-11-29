@@ -211,6 +211,21 @@ def test_purge_deletes_no_workspace_when_the_base_is_home_or_above(tmp_path: Pat
         assert any("the home directory or above it" in k for k in plan.keep)
 
 
+def test_purge_deletes_the_kept_code_stamps(tmp_path: Path) -> None:
+    """The code stamps tmap keeps across processes are derived data: a purge deletes them, and
+    they are not listed among what is kept.
+
+    MUTATION (verified RED): leave code_stamps.json out of purge_plan -> it is kept as "not tmap
+    data"."""
+    home = tmp_path / "home"
+    tm = home / ".treasure-map"
+    tm.mkdir(parents=True, exist_ok=True)
+    (tm / "code_stamps.json").write_text("{}")
+    plan = un.purge_plan(tm_home=tm, atlas=tm / "atlas.db", workspace_dir=tm / "ws", home=home)
+    assert tm / "code_stamps.json" in plan.delete
+    assert not [k for k in plan.keep if "code_stamps.json" in k]
+
+
 def test_a_non_tmap_atlas_is_kept(tmp_path: Path) -> None:
     home = tmp_path / "home"
     tm = home / ".treasure-map"

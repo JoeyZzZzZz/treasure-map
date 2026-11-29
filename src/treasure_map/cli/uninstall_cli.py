@@ -111,7 +111,12 @@ def _uninstall(purge_data: bool, assume_yes: bool, dry_run: bool) -> None:
         for line in data.keep:
             click.echo(f"  {line}")
     else:
-        for p in (tm_home / "config.yaml", tm_home / ".env", tm_home / "last_run.json"):
+        for p in (
+            tm_home / "config.yaml",
+            tm_home / ".env",
+            tm_home / "last_run.json",
+            tm_home / "code_stamps.json",
+        ):
             if p.exists() and p not in data.delete:
                 click.echo(f"  {p}")
         for p in data.delete:

@@ -53,7 +53,7 @@ def _isolate_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[N
 
 
 @pytest.fixture(scope="session")
-def _real_code_stamps() -> list[tuple[object, str]]:
+def _real_code_stamps(tmp_path_factory: pytest.TempPathFactory) -> list[tuple[object, str]]:
     """Each process-global stamp ``@cache`` function paired with the real package's value for it,
     read once with the installed tree. A test that points ``rescan_version._PACKAGE`` at an edited
     copy and warms one of these would otherwise fix its cache at the copy's value for every later
@@ -62,10 +62,17 @@ def _real_code_stamps() -> list[tuple[object, str]]:
     that monkeypatched the attribute to a plain function."""
     from treasure_map.lib import rescan_version
 
-    return [
-        (rescan_version.hunt_code_version, rescan_version.hunt_code_version()),
-        (rescan_version.pipeline_code_version, rescan_version.pipeline_code_version()),
-    ]
+    # Session-scoped, so it runs BEFORE the per-test _isolate_home: without its own home here the
+    # stamps' cross-process cache would be written into the developer's real ~/.treasure-map.
+    home = tmp_path_factory.mktemp("stamp_home")
+    (home / ".treasure-map").mkdir()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(Path, "home", classmethod(lambda cls: home))
+        return [
+            (rescan_version.hunt_code_version, rescan_version.hunt_code_version()),
+            (rescan_version.pipeline_code_version, rescan_version.pipeline_code_version()),
+            (rescan_version.kept_diff_code_version, rescan_version.kept_diff_code_version()),
+        ]
 
 
 @pytest.fixture(autouse=True)

@@ -31,7 +31,6 @@ from treasure_map.lib.binexport_archive import (
     StoredExport,
     read_all_stored_exports,
 )
-from treasure_map.lib.diff.code_version import diff_code_version
 from treasure_map.lib.diff.currency import (
     diff_toolchain,
     hunt_inputs_digest,
@@ -43,6 +42,7 @@ from treasure_map.lib.diff.driver import _DIFF_RETRY_LIMIT
 from treasure_map.lib.diff.toolchain import current_bindiff_version
 from treasure_map.lib.query.diff_workflow import DIFF_WORKFLOW
 from treasure_map.lib.query.upstream_version import library_of
+from treasure_map.lib.rescan_version import kept_diff_code_version as diff_code_version
 from treasure_map.lib.ro_db import ro_connect
 
 _ALIGN_NOTE = (
@@ -1001,12 +1001,18 @@ def list_diffs(
     run_b_id: str | None = None,
     *,
     file_staleness: Callable[[str, str], dict[str, Any]] | None = None,
+    function_counts: bool = True,
 ) -> dict[str, Any]:
     """Every binary diffed between two runs, with each one's change profile AND its diff status —
     the browse view after a full diff. Optionally filter to a run-pair. Read-only; counts tri-state
     projections, never a verdict or a ranking (a diff is a map, not a score). diff_ok/diff_status
     ride each row so a failed (un-diffed) binary is visible, never mistaken for 'no change'.
-    ``file_staleness`` is passed on to run_pair_coverage."""
+    ``file_staleness`` is passed on to run_pair_coverage.
+
+    ``function_counts=False`` skips the two grouped per-function counts (the slowest part on a large
+    atlas, which the human ``tmap runs`` view never prints): a diffed row then carries NO
+    ``functions`` key at all — not None, which means "did not diff", and not zeros, which would read
+    as "nothing moved". Every other field is unchanged."""
     where: list[str] = []
     params: list[Any] = []
     if run_a_id is not None:
@@ -1027,21 +1033,23 @@ def list_diffs(
     # Two grouped counts over the stored tables, scoped like the listing: never a view, never a
     # pseudocode read — the per-diff split by pseudocode_sameness is get_diff_meta's.
     scope = f"SELECT dm.diff_id FROM diff_meta dm {clause}"  # noqa: S608
-    below_1 = dict(
-        atlas.execute(
-            "SELECT diff_id, COUNT(*) FROM function_alignment "  # noqa: S608
-            "WHERE alignment_state = 'aligned' AND (similarity IS NULL OR similarity < 1) "
-            f"AND diff_id IN ({scope}) GROUP BY diff_id",
-            params,
-        ).fetchall()
-    )
+    below_1: dict[str, int] = {}
     one_sided: dict[str, dict[str, dict[str, int]]] = {}
-    for did, side, state, n in atlas.execute(
-        "SELECT diff_id, side, presence_state, COUNT(*) FROM function_presence "  # noqa: S608
-        f"WHERE diff_id IN ({scope}) GROUP BY diff_id, side, presence_state",
-        params,
-    ):
-        one_sided.setdefault(did, {}).setdefault(side, {})[state or "unrecorded"] = n
+    if function_counts:
+        below_1 = dict(
+            atlas.execute(
+                "SELECT diff_id, COUNT(*) FROM function_alignment "  # noqa: S608
+                "WHERE alignment_state = 'aligned' AND (similarity IS NULL OR similarity < 1) "
+                f"AND diff_id IN ({scope}) GROUP BY diff_id",
+                params,
+            ).fetchall()
+        )
+        for did, side, state, n in atlas.execute(
+            "SELECT diff_id, side, presence_state, COUNT(*) FROM function_presence "  # noqa: S608
+            f"WHERE diff_id IN ({scope}) GROUP BY diff_id, side, presence_state",
+            params,
+        ):
+            one_sided.setdefault(did, {}).setdefault(side, {})[state or "unrecorded"] = n
     cache = _GenerationCache(atlas)
     diffs: list[dict[str, Any]] = []
     for r in rows:
@@ -1051,12 +1059,13 @@ def list_diffs(
         meta = dict(zip(_STAMP_COLS, r[len(_LIST_DIFFS_COLS) :], strict=True))
         undetermined = int(row.pop("alignment_undetermined") or 0)
         if row["diff_ok"]:
-            row["functions"] = {
-                "aligned": int(row["matched_pairs"] or 0) - undetermined,
-                "aligned_similarity_below_1": int(below_1.get(row["diff_id"], 0)),
-                "alignment_undetermined": undetermined,
-                "one_sided": one_sided.get(row["diff_id"], {}),
-            }
+            if function_counts:
+                row["functions"] = {
+                    "aligned": int(row["matched_pairs"] or 0) - undetermined,
+                    "aligned_similarity_below_1": int(below_1.get(row["diff_id"], 0)),
+                    "alignment_undetermined": undetermined,
+                    "one_sided": one_sided.get(row["diff_id"], {}),
+                }
             row["blind_spot"] = None
         else:
             # A diff that did not run has no counts to give: zeros would read as "nothing moved".
@@ -1084,15 +1093,18 @@ def list_diffs(
     return result
 
 
-def list_diff_pairs(atlas: sqlite3.Connection) -> list[dict[str, Any]]:
+def list_diff_pairs(
+    atlas: sqlite3.Connection, *, function_counts: bool = True
+) -> list[dict[str, Any]]:
     """Every binary diff grouped by its run pair, newest pair first — the per-pair browse view.
 
     The rows are ``list_diffs(atlas)["diffs"]`` unchanged (an unfiltered list_diffs computes no
     coverage and reads no file_staleness). Each entry carries the pair's run ids, its most recent
     diff date, the four NON-OVERLAPPING status counts (current / stale / unverified / failed, which
     sum to total), and the pair's rows. A diff that did not run is ``failed``; an unanswerable side
-    is ``unverified`` (source_stale is None), never rounded into ``current`` or ``stale``."""
-    diffs = list_diffs(atlas)["diffs"]
+    is ``unverified`` (source_stale is None), never rounded into ``current`` or ``stale``.
+    ``function_counts`` is passed to list_diffs (False: the rows carry no ``functions`` key)."""
+    diffs = list_diffs(atlas, function_counts=function_counts)["diffs"]
     # Newest created_at per pair, over EVERY diff_meta row: a leftover whole-run row (which
     # list_diffs drops) still dates its pair, so it can move the date but never add a pair here.
     dates = {

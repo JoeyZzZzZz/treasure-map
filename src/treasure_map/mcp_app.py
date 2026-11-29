@@ -55,7 +55,6 @@ from treasure_map.lib.analyze.ghidra_runner import current_pass_version as _curr
 from treasure_map.lib.atlas.connection import open_atlas
 from treasure_map.lib.atlas.models import RunRow
 from treasure_map.lib.config.config import Config, load_config
-from treasure_map.lib.diff.code_version import diff_code_version as _diff_code_version
 from treasure_map.lib.errors import ConfigError
 from treasure_map.lib.notice import LEGAL_NOTICE
 from treasure_map.lib.overlay import _DIFF_VERDICTS, WriteContext
@@ -140,6 +139,7 @@ from treasure_map.lib.query.sink_overlay import filter_by_side as _overlay_filte
 from treasure_map.lib.query.sink_overlay import page_overlay as _page_overlay
 from treasure_map.lib.query.sink_overlay import summarize_overlay as _summarize_overlay
 from treasure_map.lib.query.triage import anchor_facts
+from treasure_map.lib.rescan_version import kept_diff_code_version as _diff_code_version
 from treasure_map.version import __version__ as _pkg_version
 from treasure_map.version import installed_commit as _installed_commit
 

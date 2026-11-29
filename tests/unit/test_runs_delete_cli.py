@@ -20,15 +20,24 @@ from click.testing import CliRunner
 from treasure_map.cli.analyze_cli import confirm_overwrite
 from treasure_map.cli.run_commands import _render_diff_pairs, runs
 from treasure_map.lib.atlas.connection import open_atlas
-from treasure_map.lib.atlas.models import DiffMetaRow, InstanceRow
+from treasure_map.lib.atlas.models import (
+    DiffMetaRow,
+    FunctionAlignmentRow,
+    FunctionPresenceRow,
+    InstanceRow,
+)
 from treasure_map.lib.atlas.writer import (
     add_diff_meta,
+    add_function_alignment,
+    add_function_presence,
     add_instance,
     begin_run,
     finish_run,
     upsert_pattern,
 )
 from treasure_map.lib.errors import TreasureMapError
+from treasure_map.lib.query import diff_align
+from treasure_map.lib.query.diff_align import list_diff_pairs
 from treasure_map.lib.query.runs import run_recorded_elsewhere
 from treasure_map.lib.run_delete import plan_delete
 from treasure_map.lib.storage.connection import open_db
@@ -728,3 +737,120 @@ def test_scan_does_not_prompt_s1_when_atlas_is_missing(
         scan, [str(fw), "--run-id", "fresh", "--atlas", str(tmp_path / "atlas.db")]
     )
     assert "overwrites an earlier scan" not in out.output  # no false S1 on a fresh atlas
+
+
+# ── the human view skips the two per-function counts ─────────────────────────────────
+
+
+def _atlas_with_function_rows(tmp: Path) -> Path:
+    """``_atlas`` plus NON-EMPTY per-function rows on the diffed binary (libok): two aligned pairs
+    below similarity 1 and one at 1, and one-sided functions on both sides — so a count that is
+    skipped, or zeroed, is visible."""
+    atlas = _atlas(tmp)
+    conn = open_atlas(atlas)
+    did = "av::bv::libok"
+    add_function_alignment(
+        conn,
+        [
+            FunctionAlignmentRow(did, "0x10", "0x10", 0.9, "aligned", similarity=0.5),
+            FunctionAlignmentRow(did, "0x20", "0x20", 0.9, "aligned", similarity=None),
+            FunctionAlignmentRow(did, "0x30", "0x30", 0.9, "aligned", similarity=1.0),
+        ],
+    )
+    add_function_presence(
+        conn,
+        [
+            FunctionPresenceRow(did, "a", "0x40", "one_sided"),
+            FunctionPresenceRow(did, "b", "0x50", "one_sided"),
+            FunctionPresenceRow(did, "b", "0x60", "one_sided"),
+        ],
+    )
+    conn.close()
+    return atlas
+
+
+def test_skipping_the_function_counts_sends_neither_grouped_query(tmp_path: Path) -> None:
+    """With ``function_counts=False`` neither per-function GROUP BY is sent; with True both are
+    (which proves the trace really sees them).
+
+    MUTATION (verified RED): ignore the parameter (always count) -> the False run sends both."""
+    conn = open_atlas(_atlas_with_function_rows(tmp_path))
+    try:
+        sent: list[str] = []
+        conn.set_trace_callback(sent.append)
+        list_diff_pairs(conn, function_counts=False)
+        skipped = list(sent)
+        sent.clear()
+        list_diff_pairs(conn, function_counts=True)
+        counted = list(sent)
+    finally:
+        conn.close()
+    tables = ("FROM function_alignment", "FROM function_presence")
+    assert not [q for q in skipped if any(t in q for t in tables)]
+    assert all(any(t in q for q in counted) for t in tables)
+
+
+def test_the_human_view_asks_for_no_counts_and_json_does(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``tmap runs`` passes ``function_counts=False``; ``tmap runs --json`` passes True.
+
+    MUTATION (verified RED): pass a constant True, or a constant False -> one of the two is
+    wrong."""
+    atlas = _atlas_with_function_rows(tmp_path)
+    seen: list[object] = []
+    real = diff_align.list_diff_pairs
+
+    def spy(conn: sqlite3.Connection, **kw: object) -> list[dict[str, object]]:
+        seen.append(kw.get("function_counts"))
+        return real(conn, **kw)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(diff_align, "list_diff_pairs", spy)
+    assert _invoke(atlas, []).exit_code == 0
+    assert _invoke(atlas, ["--json"]).exit_code == 0
+    assert seen == [False, True]
+
+
+@pytest.mark.parametrize("show_all", [False, True])
+def test_the_human_view_prints_the_same_without_the_counts(tmp_path: Path, show_all: bool) -> None:
+    """The rendered pair view is identical with and without the counts.
+
+    MUTATION (verified RED): let the skip branch also change a row's status (count a diffed row as
+    failed when its counts are skipped) -> the rendered pair line differs."""
+    conn = open_atlas(_atlas_with_function_rows(tmp_path))
+    try:
+        counted = _render_diff_pairs(list_diff_pairs(conn, function_counts=True), show_all=show_all)
+        skipped = _render_diff_pairs(
+            list_diff_pairs(conn, function_counts=False), show_all=show_all
+        )
+    finally:
+        conn.close()
+    assert counted and skipped == counted
+
+
+def test_a_skipped_count_is_absent_not_zero_and_not_none(tmp_path: Path) -> None:
+    """Skipped counts leave a diffed row with NO ``functions`` key (None means "did not diff", 0
+    would read as "nothing moved"); an undiffed row still says ``did_not_diff``.
+
+    MUTATION (verified RED): fill ``functions`` with zeros, or with None -> RED."""
+    conn = open_atlas(_atlas_with_function_rows(tmp_path))
+    try:
+        (pair,) = list_diff_pairs(conn, function_counts=False)
+    finally:
+        conn.close()
+    by_bin = {r["binary"]: r for r in pair["diffs"]}
+    assert "functions" not in by_bin["libok"]
+    assert by_bin["libok"]["blind_spot"] is None
+    assert by_bin["libbad"]["blind_spot"] == "did_not_diff"
+    assert by_bin["libbad"]["functions"] is None
+
+
+def test_runs_json_still_carries_the_function_counts(tmp_path: Path) -> None:
+    """``tmap runs --json`` is unchanged: a diffed row still carries both counts.
+
+    MUTATION (verified RED): skip the counts for --json too -> the keys are gone."""
+    data = json.loads(_invoke(_atlas_with_function_rows(tmp_path), ["--json"]).output)
+    (pair,) = data["diffs"]
+    ok = next(r for r in pair["diffs"] if r["diff_ok"])
+    assert ok["functions"]["aligned_similarity_below_1"] == 2
+    assert ok["functions"]["one_sided"] == {"a": {"one_sided": 1}, "b": {"one_sided": 2}}

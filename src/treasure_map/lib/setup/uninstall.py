@@ -459,8 +459,9 @@ def purge_plan(*, tm_home: Path, atlas: Path, workspace_dir: Path, home: Path) -
             delete.append(p)
         else:
             keep.append(f"{p}: not written by tmap init")
-    if (tm_home / "last_run.json").is_file():
-        delete.append(tm_home / "last_run.json")
+    for derived in ("last_run.json", "code_stamps.json"):
+        if (tm_home / derived).is_file():
+            delete.append(tm_home / derived)
     if tm_home.is_dir() and not tm_home.is_symlink():
         # anything else in ~/.treasure-map is listed too
         named = (*delete, atlas, workspace_dir, *(tm_home / n for n in _ACCOUNTED_IN_TM_HOME))

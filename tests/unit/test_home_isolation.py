@@ -82,3 +82,37 @@ def test_a_tm_override_in_the_shell_never_reaches_a_test(tmp_path: Path) -> None
     )
     assert res.returncode == 0, res.stdout[-3000:]
     assert "2 passed" in res.stdout
+
+
+def test_the_code_stamp_cache_never_lands_in_the_real_home(tmp_path: Path) -> None:
+    """The session-scoped stamp fixture runs before the per-test home redirect; it must read the
+    stamps under a home of its own, or their cross-process cache is written into the developer's
+    real ~/.treasure-map.
+
+    MUTATION (verified RED): read the stamps in ``_real_code_stamps`` without its own home -> the
+    child run writes ``<real>/.treasure-map/code_stamps.json``."""
+    import subprocess
+    import sys
+
+    real = tmp_path / "real"
+    (real / ".treasure-map").mkdir(parents=True)
+    probe = Path(__file__).with_name("home_isolation_probe.py")
+    res = subprocess.run(  # noqa: S603 -- this interpreter, fixed arguments
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            f"{probe}::test_a_dotenv_is_sourced",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        env={**os.environ, "HOME": str(real)},
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert not (real / ".treasure-map" / "code_stamps.json").exists()

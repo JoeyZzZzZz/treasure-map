@@ -1829,7 +1829,8 @@ def runs(
             return
         run_rows = run_list_runs(conn)
         live = _live_instance_counts(conn)
-        pairs = list_diff_pairs(conn)
+        # The human view prints no per-function counts; only --json carries them.
+        pairs = list_diff_pairs(conn, function_counts=as_json)
     finally:
         conn.close()
     current_build = current_pass_version()

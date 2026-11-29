@@ -33,6 +33,14 @@ the standard library and sqlite). pyelftools is the one dependency that changes 
 so it rides in the scan stamp by version; the Ghidra/toolchain versions are recorded with the run
 separately, and the per-binary extraction pass is its own ``build_hash`` axis.
 
+KEPT ACROSS PROCESSES. Hashing a closure parses every module in it, which costs most of a second,
+and every CLI command is a new process. So the three stamps a command reads at startup — the two
+above and the diff code version — are kept in ``~/.treasure-map/code_stamps.json``, keyed by a
+sha256 over the Python minor version and the bytes of EVERY file in the package (not by mtime and
+size, which an edit of the same length can leave unchanged). Any edit to the package is a new key
+and the stamps are hashed again; the file is derived, and deleting it costs one re-hash.
+``code_version_of`` stays a pure, uncached function.
+
 This module is excluded from the two hashes it computes (``CLOSURE_EXCLUDED`` here, and
 ``lib.rescan_version`` in ``lib.diff.code_version._EXCLUDED``): nothing it returns is written into a
 content row, so an edit to it must not read every run as stale.
@@ -44,7 +52,11 @@ import ast
 import hashlib
 import importlib.metadata
 import json
+import os
+import re
 import sqlite3
+import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -53,7 +65,7 @@ from pydantic import BaseModel
 
 # Reused verbatim from the diff code-version so both stamps normalise source the same way; that
 # module is NOT modified from here (it is itself a hashed diff entry).
-from treasure_map.lib.diff.code_version import _canon, _module_path
+from treasure_map.lib.diff.code_version import _canon, _module_path, diff_code_version
 from treasure_map.version import UNKNOWN_VERSION
 
 # The treasure_map package directory (this file is <pkg>/lib/rescan_version.py).
@@ -379,17 +391,116 @@ def code_version_of(package_dir: Path, root: str) -> str:
     return "src-" + hashlib.sha256(blob.encode("ascii")).hexdigest()[:16]
 
 
+# ── the stamps, kept across processes ─────────────────────────────────────────────────
+
+_STAMP_CACHE_FORMAT = 1
+_KEPT_STAMP_RE = re.compile(r"src-[0-9a-f]{16}")
+
+
+def _stamp_cache_path() -> Path:
+    """Where the kept stamps live. Resolved at call time (never a module constant), so a test's
+    redirected home is honoured."""
+    return Path.home() / ".treasure-map" / "code_stamps.json"
+
+
+def _content_key(package_dir: Path) -> str:
+    """The cache key: sha256 over the Python minor version, then every regular file under
+    ``package_dir`` (``__pycache__`` skipped) in sorted relative-path order, each as
+    ``path NUL length NUL bytes``. The bytes, not mtime and size: an edit of the same length with
+    the old mtime put back must still be a new key."""
+    package_dir = Path(package_dir)
+    h = hashlib.sha256()
+    h.update(f"py{sys.version_info[0]}.{sys.version_info[1]}".encode() + b"\0")
+    files: list[tuple[str, Path]] = []
+    for path in package_dir.rglob("*"):
+        rel = path.relative_to(package_dir)
+        if "__pycache__" in rel.parts or not path.is_file():
+            continue
+        files.append((rel.as_posix(), path))
+    for rel_s, path in sorted(files):
+        data = path.read_bytes()
+        h.update(rel_s.encode() + b"\0" + str(len(data)).encode() + b"\0" + data)
+    return h.hexdigest()
+
+
+def _read_stamp_cache(path: Path) -> dict[str, object] | None:
+    """The kept record, or None when there is none to trust (missing, unreadable, not JSON, not the
+    expected shape). Never raises and never warns: a bad file is only a cache miss."""
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(record, dict) or record.get("format") != _STAMP_CACHE_FORMAT:
+        return None
+    if not isinstance(record.get("key"), str) or not isinstance(record.get("stamps"), dict):
+        return None
+    return record
+
+
+def _write_stamp_cache(path: Path, record: dict[str, object]) -> None:
+    """Replace the kept record atomically. Written only into an EXISTING ``~/.treasure-map/`` (the
+    cache never creates it); any OSError is swallowed and the temp file removed."""
+    if not path.parent.is_dir():
+        return
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _kept_stamp(name: str, compute: Callable[[], str]) -> str:
+    """The stamp ``name`` from the kept record when it was hashed from these exact package bytes,
+    else ``compute()`` — stored for the next process, and returned whether or not the store
+    succeeded. The key is worked out on every call (each caller is itself ``@cache``d, so once per
+    process each): a separate memo would outlive a test's ``cache_clear()`` after it pointed
+    ``_PACKAGE`` at an edited copy."""
+    try:
+        key = _content_key(_PACKAGE)
+    except OSError:
+        return compute()
+    path = _stamp_cache_path()
+    record = _read_stamp_cache(path)
+    same_key = record is not None and record["key"] == key
+    if same_key and record is not None:
+        kept = record["stamps"]
+        value = kept.get(name) if isinstance(kept, dict) else None
+        if isinstance(value, str) and _KEPT_STAMP_RE.fullmatch(value):
+            return value
+    value = compute()
+    stamps: dict[str, object] = {}
+    if same_key and record is not None and isinstance(record["stamps"], dict):
+        stamps = dict(record["stamps"])
+    stamps[name] = value
+    _write_stamp_cache(path, {"format": _STAMP_CACHE_FORMAT, "key": key, "stamps": stamps})
+    return value
+
+
 @cache
 def pipeline_code_version() -> str:
-    """The scan's code hash for the installed package. Cached: the source cannot change under a
-    running process in any way this value should follow mid-session."""
-    return code_version_of(_PACKAGE, PIPELINE_ROOT)
+    """The scan's code hash for the installed package. Cached for the process (the source cannot
+    change under a running process in any way this value should follow mid-session) and kept across
+    processes by package content (``_kept_stamp``)."""
+    return _kept_stamp("pipeline", lambda: code_version_of(_PACKAGE, PIPELINE_ROOT))
 
 
 @cache
 def hunt_code_version() -> str:
-    """The hunt's code hash for the installed package. Cached, as ``pipeline_code_version``."""
-    return code_version_of(_PACKAGE, HUNT_ROOT)
+    """The hunt's code hash for the installed package. Cached and kept, as
+    ``pipeline_code_version``."""
+    return _kept_stamp("hunt", lambda: code_version_of(_PACKAGE, HUNT_ROOT))
+
+
+@cache
+def kept_diff_code_version() -> str:
+    """``lib.diff.code_version.diff_code_version`` kept across processes by package content, for
+    the readers that compare it at startup (the diff listings, the MCP server). The diff code
+    version itself, and the writers that stamp it, are unchanged."""
+    return _kept_stamp("diff", diff_code_version)
 
 
 def _read_pyelftools() -> str:
