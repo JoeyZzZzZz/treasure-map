@@ -71,14 +71,24 @@ class World:
         fields: Sequence[tuple[str, str]] = (),
         imports: dict[str, list[tuple[str, str | None]]] | None = None,
         strings: dict[str, list[tuple[str, str]]] | None = None,
+        # path -> (string_value, string_addr, ref_at, ref_in_func, ref_in_func_addr)
+        refs: dict[str, list[tuple[str, str, str, str | None, str | None]]] | None = None,
         binaries: tuple[str, ...] = (SVC, RC),
+        stale: Sequence[str] = (),  # binaries left from an earlier scan: not in current_binaries
         adb: str = "present",  # present | unrecorded | missing | garbage
     ) -> None:
         self.tmp = tmp
         self.atlas_path = tmp / "atlas.db"
         self.adb_path = tmp / "analysis.db"
         if adb in ("present", "garbage"):
-            self._analysis(binaries, imports or {}, strings or {}, garbage=adb == "garbage")
+            self._analysis(
+                binaries,
+                imports or {},
+                strings or {},
+                refs or {},
+                stale=stale,
+                garbage=adb == "garbage",
+            )
         conn = open_atlas(self.atlas_path)
         pid = upsert_pattern(
             conn,
@@ -124,7 +134,9 @@ class World:
         binaries: tuple[str, ...],
         imports: dict[str, list[tuple[str, str | None]]],
         strings: dict[str, list[tuple[str, str]]],
+        refs: dict[str, list[tuple[str, str, str, str | None, str | None]]],
         *,
+        stale: Sequence[str] = (),
         garbage: bool,
     ) -> None:
         if garbage:
@@ -132,10 +144,13 @@ class World:
             return
         conn = open_db(self.adb_path)
         for i, path in enumerate(binaries):
+            # A stale binary carries an earlier last_seen_at, so current_binaries (last_seen_at ==
+            # the max) leaves it out; 't1' is the current scan.
+            seen = "t0" if path in stale else "t1"
             bid = conn.execute(
                 "INSERT INTO binaries (name, path, sha256, last_seen_at, pass_version) "
-                "VALUES (?, ?, ?, 't1', ?)",
-                (path.rsplit("/", 1)[-1], path, f"{i:064x}", current_pass_version()),
+                "VALUES (?, ?, ?, ?, ?)",
+                (path.rsplit("/", 1)[-1], path, f"{i:064x}", seen, current_pass_version()),
             ).lastrowid
             for name, source in imports.get(path, []):
                 conn.execute(
@@ -146,6 +161,12 @@ class World:
                 conn.execute(
                     "INSERT INTO strings (binary_id, value, address) VALUES (?, ?, ?)",
                     (bid, value, addr),
+                )
+            for value, saddr, ref_at, rfunc, rfunc_addr in refs.get(path, []):
+                conn.execute(
+                    "INSERT INTO string_refs (binary_id, string_addr, string_value, ref_at, "
+                    "ref_in_func, ref_in_func_addr, segment) VALUES (?, ?, ?, ?, ?, ?, '.text')",
+                    (bid, saddr, value, ref_at, rfunc, rfunc_addr),
                 )
         conn.commit()
         conn.close()
@@ -313,7 +334,8 @@ def test_a_binary_importing_a_listener_carries_its_symbols_and_one_that_does_not
     them (only look-alikes) carries no ``net_imports`` row at all — never an empty one.
 
     MUTATION (verified RED): match by prefix (``func_name GLOB 'recv*'``) -> the look-alike binary
-    gets a row -> RED; attach the row when empty -> RED."""
+    gets a row -> RED; attach the row when empty -> RED; read every binary of the run
+    (``binary_id = ? OR 1``) -> the sibling binary's ``recv`` / ``accept`` read onto svc -> RED."""
     imports: dict[str, list[tuple[str, str | None]]] = {
         SVC: [("recv", "decompiler"), ("bind", "elf_dynamic_symbols"), ("printf", "decompiler")]
     }
@@ -327,9 +349,14 @@ def test_a_binary_importing_a_listener_carries_its_symbols_and_one_that_does_not
             ],
         }
     ]
-    lookalike = {SVC: [("recv_all", "decompiler"), ("listener", "decompiler")]}
+    # svc imports only look-alikes; a SIBLING binary of the same run imports real listener
+    # symbols. svc still carries none: the read is scoped to svc's own binary_id.
+    lookalike: dict[str, list[tuple[str, str | None]]] = {
+        SVC: [("recv_all", "decompiler"), ("listener", "decompiler")],
+        RC: [("recv", "decompiler"), ("accept", "decompiler")],
+    }
     (tmp_path / "b").mkdir()
-    ex = World(tmp_path / "b", imports=lookalike, binaries=(SVC,)).explain()
+    ex = World(tmp_path / "b", imports=lookalike, binaries=(SVC, RC)).explain()
     assert _reach_rows(ex, "net_imports") == []
     assert _reach_rows(ex, "analysis_facts") == []  # read, and found nothing
 
@@ -338,34 +365,85 @@ def test_a_start_string_in_another_binary_names_it_and_a_near_miss_names_nothing
     tmp_path: Path,
 ) -> None:
     """``start_svc`` / ``stop_svc`` held by ``rc`` read as two rows on svc's candidate, each with
-    its address, ``rc``'s full path and the ``launched_by`` call; ``start_svcx`` and a sentence
-    that merely contains ``start_svc`` read as nothing (equality, not substring).
+    its address, ``rc``'s full path and the ``get_string_reference_anchors`` call that reads where
+    the string is referenced (never ``launched_by``, which reads exec edges); ``start_svcx`` and a
+    sentence that merely contains ``start_svc`` read as nothing (equality, not substring). With no
+    string-reference export for rc, each row says ``string_refs_not_exported``.
 
     MUTATION (verified RED): match as a substring (``instr``) -> the near misses read -> RED;
     give ``in_binary`` as the file name -> RED."""
     strings = {RC: [("stop_svc", "0x2000"), ("start_svc", "0x1000")]}
     ex = World(tmp_path / "a", strings=strings).explain()
-    read_with = f"launched_by(target=svc, run_id={RUN})"
+
+    def _rw(value: str) -> str:
+        return f"get_string_reference_anchors(text={value}, binary={RC}, run_id={RUN})"
+
     assert _reach_rows(ex, "rc_launch_string") == [
         {
             "via": "rc_launch_string",
             "string": "start_svc",
             "address": "0x1000",
             "in_binary": RC,
-            "read_with": read_with,
+            "read_with": _rw("start_svc"),
+            "refs_note": "string_refs_not_exported",
         },
         {
             "via": "rc_launch_string",
             "string": "stop_svc",
             "address": "0x2000",
             "in_binary": RC,
-            "read_with": read_with,
+            "read_with": _rw("stop_svc"),
+            "refs_note": "string_refs_not_exported",
         },
     ]
     near = {RC: [("start_svcx", "0x1000"), ("now start_svc here", "0x1100")]}
     (tmp_path / "b").mkdir()
     ex = World(tmp_path / "b", strings=near).explain()
     assert _reach_rows(ex, "rc_launch_string") == []
+
+
+def test_a_start_string_only_in_a_non_current_binary_is_not_read(tmp_path: Path) -> None:
+    """current_binaries is the latest scan alone: an ``rc`` left from an earlier scan (an older
+    ``last_seen_at``) that holds ``start_svc`` is not a launch string of this run — the candidate's
+    own binary stays current, so the explain reads normally and finds no launch string.
+
+    MUTATION (verified RED): join ``binaries`` instead of ``current_binaries`` -> the stale rc's
+    ``start_svc`` reads -> RED."""
+    strings = {RC: [("start_svc", "0x1000"), ("stop_svc", "0x2000")]}
+    ex = World(tmp_path, strings=strings, stale=(RC,)).explain()
+    assert _reach_rows(ex, "rc_launch_string") == []
+    assert _reach_rows(ex, "analysis_facts") == []  # svc is current: read, and found nothing
+
+
+def test_a_launch_string_carries_the_functions_that_reference_this_copy(tmp_path: Path) -> None:
+    """Each launch-string row carries the resolved references to THIS copy of the string: up to
+    three ``{ref_at, ref_in_func, ref_in_func_addr}`` (``refs_count`` past three), matched to the
+    string's own address so a second copy at another address borrows nothing — a copy that was
+    exported but resolved nothing to it says ``no_resolved_dataref``.
+
+    MUTATION (verified RED): skip the string_refs read (attach nothing) -> the refs go missing ->
+    RED; drop the integer address match (take every ref of the value) -> the second copy borrows
+    them -> RED."""
+    # start_svc has two copies in rc; four refs resolve to the 0x1000 copy alone.
+    strings = {RC: [("start_svc", "0x1000"), ("start_svc", "0x2000")]}
+    refs = {
+        RC: [
+            ("start_svc", "0x1000", f"0x{i:04x}", f"FUN_{i:08x}", f"0x{i:04x}") for i in range(1, 5)
+        ]
+    }
+    ex = World(tmp_path, strings=strings, refs=refs).explain()
+    rows = _reach_rows(ex, "rc_launch_string")
+    pinned = next(r for r in rows if r["address"] == "0x1000")  # the copy the refs resolve to
+    other = next(r for r in rows if r["address"] == "0x2000")  # the second copy, no ref here
+    assert pinned["refs"] == [
+        {"ref_at": f"0x{i:04x}", "ref_in_func": f"FUN_{i:08x}", "ref_in_func_addr": f"0x{i:04x}"}
+        for i in range(1, 4)
+    ]
+    assert pinned["refs_count"] == 4 and "refs_note" not in pinned
+    assert "refs" not in other and other.get("refs_note") == "no_resolved_dataref"
+    assert other["read_with"] == (
+        f"get_string_reference_anchors(text=start_svc, binary={RC}, run_id={RUN})"
+    )
 
 
 @pytest.mark.parametrize(
@@ -432,6 +510,7 @@ def _full_world(tmp_path: Path) -> World:
         fields=[(RUN, "ssid"), (RUN, "other")],
         imports={SVC: [("recv", "decompiler")]},
         strings={RC: [("start_svc", "0x1000")]},
+        refs={RC: [("start_svc", "0x1000", "0x43a60", "FUN_00043a60", "0x43a00")]},
     )
 
 
@@ -618,11 +697,14 @@ def test_the_cli_shows_the_rows_in_json_and_one_line_per_kind_in_the_view(tmp_pa
     reach = next(d for d in data["dimensions"] if d["name"] == "reachability")
     (rc,) = [r for r in reach["evidence"] if r.get("via") == "rc_launch_string"]
     assert rc["in_binary"] == RC
+    assert rc["refs"] == [
+        {"ref_at": "0x43a60", "ref_in_func": "FUN_00043a60", "ref_in_func_addr": "0x43a00"}
+    ]
     view = CliRunner().invoke(triage_cmd, args)
     assert view.exit_code == 0, view.output
     assert "form fields: 1 true / 1 uncertain" in view.output
     assert "network imports: recv" in view.output
-    assert f"launch strings: start_svc @ {RC}" in view.output
+    assert f"launch strings: start_svc @ {RC} (ref in FUN_00043a60)" in view.output
     for line in _READ_FACTS_DOES_NOT:
         assert f"DOES NOT: {line}" in view.output
 

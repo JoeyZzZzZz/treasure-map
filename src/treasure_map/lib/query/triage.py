@@ -3774,6 +3774,64 @@ def _not_read(why: str) -> dict[str, Any]:
     return {"via": "analysis_facts", "status": "not_read", "why": why}
 
 
+# At most this many resolved references are carried on a launch-string row; past it the row keeps
+# the count in ``refs_count``.
+_LAUNCH_REFS_SHOWN = 3
+
+
+def _addr_int(addr: object) -> int | None:
+    """``addr`` parsed as a hex address, or None when it is not one. The two tables that hold a
+    string's address (``strings.address`` and ``string_refs.string_addr``) need not spell it the
+    same width, so a launch string's refs are matched by this integer, never by text."""
+    try:
+        return int(addr, 16) if isinstance(addr, str) else None
+    except ValueError:
+        return None
+
+
+def _launch_string_refs(
+    adb: sqlite3.Connection, binary_id: int, value: str, address: object
+) -> dict[str, Any]:
+    """The resolved data references to this exact copy of a launch string — the functions that
+    reference ``value`` at ``address`` in binary ``binary_id`` — read out of ``string_refs``.
+
+    The copy is pinned by an integer address match: a value with two copies in one binary
+    (``dnsmasq`` has two) must not borrow the other copy's refs. Returns ``refs`` (at most
+    ``_LAUNCH_REFS_SHOWN`` ``{ref_at, ref_in_func, ref_in_func_addr}``, each the referencing
+    instruction and the function holding it — NOT a launcher — with ``refs_count`` when more were
+    resolved), or a ``refs_note`` saying why there are none: ``string_refs_not_exported`` (this
+    binary carries no string-reference export — UNKNOWN, never "unreferenced") or
+    ``no_resolved_dataref`` (it was exported and resolved none to this address)."""
+    want = _addr_int(address)
+    try:
+        found = adb.execute(
+            "SELECT ref_at, ref_in_func, ref_in_func_addr, string_addr FROM string_refs "
+            "WHERE binary_id = ? AND string_value = ? ORDER BY ref_at, id",
+            (binary_id, value),
+        ).fetchall()
+    except sqlite3.Error:
+        found = []
+    here = [r for r in found if _addr_int(r["string_addr"]) == want]
+    if here:
+        out: dict[str, Any] = {
+            "refs": [
+                {
+                    "ref_at": r["ref_at"],
+                    "ref_in_func": r["ref_in_func"],
+                    "ref_in_func_addr": r["ref_in_func_addr"],
+                }
+                for r in here[:_LAUNCH_REFS_SHOWN]
+            ]
+        }
+        if len(here) > _LAUNCH_REFS_SHOWN:
+            out["refs_count"] = len(here)
+        return out
+    from treasure_map.lib.facts import _string_refs_exported  # facts imports this package
+
+    exported = _string_refs_exported(adb, binary_id)
+    return {"refs_note": "no_resolved_dataref" if exported else "string_refs_not_exported"}
+
+
 def _analysis_facts(conn: sqlite3.Connection, c: TriageCandidate) -> tuple[dict[str, Any], ...]:
     """The ``reachability`` rows read out of the candidate's run's analysis.db: ``net_imports``
     (the binary imports a listener / receive symbol) and ``rc_launch_string`` (a binary of the run
@@ -3832,20 +3890,25 @@ def _analysis_facts(conn: sqlite3.Connection, c: TriageCandidate) -> tuple[dict[
             )
         name = Path(c.binary_path).name
         for r in adb.execute(
-            "SELECT s.value, s.address, b.path FROM strings s "
+            "SELECT s.value, s.address, b.path, b.id FROM strings s "
             "JOIN current_binaries b ON b.id = s.binary_id "
             "WHERE s.value IN (?, ?) ORDER BY b.path, s.address, s.value",
             (f"start_{name}", f"stop_{name}"),
         ):
-            rows.append(
-                {
-                    "via": "rc_launch_string",
-                    "string": r["value"],
-                    "address": r["address"],
-                    "in_binary": r["path"],
-                    "read_with": f"launched_by(target={name}, run_id={run_id})",
-                }
-            )
+            row = {
+                "via": "rc_launch_string",
+                "string": r["value"],
+                "address": r["address"],
+                "in_binary": r["path"],
+                # The call that reads this string in full — where it is referenced — not
+                # launched_by, which reads exec edges (a different, often empty, fact).
+                "read_with": (
+                    f"get_string_reference_anchors(text={r['value']}, "
+                    f"binary={r['path']}, run_id={run_id})"
+                ),
+            }
+            row.update(_launch_string_refs(adb, r["id"], r["value"], r["address"]))
+            rows.append(row)
         return tuple(rows)
     except sqlite3.Error as exc:
         return (_not_read(f"unreadable: {exc}"),)

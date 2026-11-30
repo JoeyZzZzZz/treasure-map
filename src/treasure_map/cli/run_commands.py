@@ -1298,10 +1298,16 @@ def _read_fact_lines(d: Dimension) -> list[str]:
             lines.append(f"network imports: {names}")
     launch = [r for r in rows if r.get("via") == "rc_launch_string"]
     if launch:
-        lines.append(
-            "launch strings: "
-            + ", ".join(f"{r.get('string')} @ {r.get('in_binary')}" for r in launch)
-        )
+        parts = []
+        for r in launch:
+            s = f"{r.get('string')} @ {r.get('in_binary')}"
+            funcs = [
+                ref.get("ref_in_func") for ref in r.get("refs") or () if ref.get("ref_in_func")
+            ]
+            if funcs:
+                s += f" (ref in {funcs[0]})"
+            parts.append(s)
+        lines.append("launch strings: " + ", ".join(parts))
     for r in rows:
         if r.get("via") == "analysis_facts":
             lines.append(f"analysis facts not read: {r.get('why')}")
