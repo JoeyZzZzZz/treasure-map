@@ -31,7 +31,12 @@ from treasure_map.lib.fmt_spec import arity as fmt_arity
 from treasure_map.lib.fmt_spec import conversions as fmt_conversions
 from treasure_map.lib.pattern.extractor_names import REGISTRY as _EXTRACTOR_NAMES
 from treasure_map.lib.pattern.sink_vocabulary import CMD, FMT_STRING, PATH_SINK
-from treasure_map.lib.query.nvram import _web_settable, run_scope
+from treasure_map.lib.query.nvram import (
+    _frontend_evidence,
+    _frontend_settable,
+    _web_settable,
+    run_scope,
+)
 from treasure_map.lib.query.sink_impact import (
     CONSTRAINED_MARKERS,
     NVRAM_GETTERS,
@@ -40,6 +45,7 @@ from treasure_map.lib.query.sink_impact import (
 )
 from treasure_map.lib.query.string_edges import _cols as _edge_cols
 from treasure_map.lib.query.string_edges import edges_reaching_callee, is_candidate_edge
+from treasure_map.lib.ro_db import ro_connect
 
 logger = logging.getLogger(__name__)
 
@@ -3650,12 +3656,18 @@ def _verify_steps(candidate: TriageCandidate) -> tuple[str, ...]:
     )
 
 
-def explain_candidate(conn: sqlite3.Connection, evidence_ref: str) -> CandidateExplanation | None:
+def explain_candidate(
+    conn: sqlite3.Connection, evidence_ref: str, *, read_facts: bool = True
+) -> CandidateExplanation | None:
     """Return a single-candidate explanation for the instance with this evidence_ref, or None.
 
     Read-only. Presents every dimension layer's honest three-state annotation, the lens caveats,
     the honest claim bounds, and a manual-verification checklist. Returns None when no instance
     carries the given evidence_ref (the caller turns that into a friendly error).
+
+    ``read_facts`` attaches the read-time facts (see ``_with_read_facts``): evidence rows only, so
+    no layer's state, value or note differs either way. A caller that prints no evidence row (the
+    hand-off's candidate block) passes False and opens no analysis.db for them.
     """
     rows = conn.execute(
         "SELECT i.reachability_status, i.blocking_mechanism, i.exposure_shape, i.origin, "
@@ -3680,13 +3692,193 @@ def explain_candidate(conn: sqlite3.Connection, evidence_ref: str) -> CandidateE
     row = rows[0]
 
     with run_scope(row["source_run_id"]):  # the summary reads web_settable too
-        return _explain_in_run(conn, evidence_ref, row)
+        return _explain_in_run(conn, evidence_ref, row, read_facts=read_facts)
+
+
+# ── read-time facts: attached by explain_candidate only, never by triage() ──────────────────────
+#
+# Three facts already in the databases that no layer reads: whether a key the function asks its
+# binary's own getter for is a collected editable form field (``form_field`` on each ``source``
+# evidence row), whether the binary imports a network listener / receive symbol, and whether some
+# binary of the run holds the string ``start_<name>`` / ``stop_<name>`` (both ``reachability``
+# evidence rows). Evidence rows only: they change no layer's state, value or note, and they are
+# attached at explain time alone, so triage() — and every rank — never reads them. A fact found is
+# a row; a fact NOT found is no row at all (never a "no"), and a database that could not be read
+# says so in an ``analysis_facts`` row rather than reading as "nothing found".
+
+# The network symbols read as a listener / receive import, matched exactly.
+_NET_IMPORT_NAMES = ("accept", "bind", "listen", "recv", "recvfrom")
+
+# What an absent read-time row and a form_field 'uncertain' do NOT mean. Each line is printed as
+# ``DOES NOT: <line>``, so each is a verb phrase. The one place the short reason codes are spelled
+# out: the rows carry the code alone.
+_READ_FACTS_DOES_NOT = (
+    "read a missing net_imports / rc_launch_string row as evidence — they are attached only when "
+    "found (a CGI or child process launched by a web server / inetd imports no listener; a launch "
+    "by alias or runtime path names no `start_<name>`);",
+    "read a form_field 'uncertain' as a 'no' — the collector under-counts by design: "
+    "not_in_collected_fields = the key is not among the editable fields it collected (hidden / "
+    "script-filled / non-[A-Za-z0-9_] names are not collected); naming_variant_only = only a "
+    "`<key>_*` field matched; not_collected = no front-end fields were collected for this run; "
+    "key_unresolved = the getter's key did not resolve.",
+)
+
+
+def _form_field(
+    conn: sqlite3.Connection,
+    run_id: str | None,
+    key: object,
+    memo: dict[tuple[str | None, str], dict[str, Any]],
+) -> dict[str, Any]:
+    """Is ``key`` one of the editable form fields the front-end collector found for ``run_id``?
+
+    ``match`` is ``True`` or ``"uncertain"`` and never anything else: the collector under-counts by
+    design (hidden inputs, script-filled values and names outside ``[A-Za-z0-9_]`` are not
+    collected), so a key it did not find may still be settable from the page. A non-match says
+    which of the four cases it is in ``reason``; a match, or a naming-variant-only match, carries
+    the ``rows`` behind it. The same join ``web_settable`` reads (``_frontend_settable`` /
+    ``_frontend_evidence``). ``memo`` holds one explain's readings, so a key asked for twice is read
+    once."""
+    if not isinstance(key, str) or not key:
+        return {"match": "uncertain", "reason": "key_unresolved"}
+    kept = memo.get((run_id, key))
+    if kept is None:
+        settable = _frontend_settable(conn, key, run_id)
+        rows = (
+            []
+            if settable is False
+            else [
+                {
+                    "field_keyword": r["field_keyword"],
+                    "source_asset": r["source_asset"],
+                    "source_rule": r["source_rule"],
+                }
+                for r in _frontend_evidence(conn, key, run_id)
+            ]
+        )
+        if settable is True:
+            kept = {"match": True, "rows": rows}
+        elif settable is False:
+            kept = {"match": "uncertain", "reason": "not_in_collected_fields"}
+        elif rows:
+            kept = {"match": "uncertain", "reason": "naming_variant_only", "rows": rows}
+        else:
+            kept = {"match": "uncertain", "reason": "not_collected"}
+        memo[(run_id, key)] = kept
+    if "rows" in kept:
+        return {**kept, "rows": [dict(r) for r in kept["rows"]]}
+    return dict(kept)
+
+
+def _not_read(why: str) -> dict[str, Any]:
+    return {"via": "analysis_facts", "status": "not_read", "why": why}
+
+
+def _analysis_facts(conn: sqlite3.Connection, c: TriageCandidate) -> tuple[dict[str, Any], ...]:
+    """The ``reachability`` rows read out of the candidate's run's analysis.db: ``net_imports``
+    (the binary imports a listener / receive symbol) and ``rc_launch_string`` (a binary of the run
+    holds ``start_<name>`` / ``stop_<name>``, ``<name>`` being this binary's file name, matched
+    exactly). Each is a row only when found. An analysis.db that cannot be read yields one
+    ``analysis_facts`` row saying why — and no other row, so "could not read" never passes for
+    "found nothing".
+
+    The run's analysis.db is the path its lineage row records, with no fallback to another
+    location: a moved file reads ``moved / deleted`` here even where a fact tool's workspaces-root
+    fallback still finds it. The binary is the ``current_binaries`` row whose ``path`` equals the
+    candidate's ``binary_path`` exactly (a file name would match every binary of that name)."""
+    run_id = c.source_run_id
+    path = None
+    if run_id is not None:
+        found = conn.execute(
+            "SELECT analysis_db_path FROM run WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        path = found[0] if found is not None else None
+    if not path:
+        return (_not_read("no recorded analysis.db"),)
+    if not Path(path).exists():
+        return (_not_read("moved / deleted"),)
+    if not c.binary_path:
+        return (_not_read("the candidate records no binary_path"),)
+    try:
+        adb = ro_connect(path, row_factory=True)
+    except sqlite3.Error as exc:
+        return (_not_read(f"unreadable: {exc}"),)
+    try:
+        # The exact path only — never resolve_binary(), whose last tier falls back to the file
+        # name — and every match fetched: a path the schema does not make unique is not one of
+        # several rows picked.
+        found = adb.execute(
+            "SELECT b.id FROM current_binaries b WHERE b.path = ?", (c.binary_path,)
+        ).fetchall()
+        if not found:
+            return (_not_read("binary not in this run's analysis.db"),)
+        if len(found) > 1:
+            return (_not_read("binary path matches several rows in this run's analysis.db"),)
+        binary = found[0]
+        rows: list[dict[str, Any]] = []
+        marks = ", ".join("?" for _ in _NET_IMPORT_NAMES)
+        net = adb.execute(
+            "SELECT DISTINCT func_name, source FROM imports "
+            f"WHERE binary_id = ? AND func_name IN ({marks}) "  # noqa: S608 -- placeholders only
+            "ORDER BY func_name, source",
+            (binary["id"], *_NET_IMPORT_NAMES),
+        ).fetchall()
+        if net:
+            rows.append(
+                {
+                    "via": "net_imports",
+                    "symbols": [{"name": r["func_name"], "source": r["source"]} for r in net],
+                }
+            )
+        name = Path(c.binary_path).name
+        for r in adb.execute(
+            "SELECT s.value, s.address, b.path FROM strings s "
+            "JOIN current_binaries b ON b.id = s.binary_id "
+            "WHERE s.value IN (?, ?) ORDER BY b.path, s.address, s.value",
+            (f"start_{name}", f"stop_{name}"),
+        ):
+            rows.append(
+                {
+                    "via": "rc_launch_string",
+                    "string": r["value"],
+                    "address": r["address"],
+                    "in_binary": r["path"],
+                    "read_with": f"launched_by(target={name}, run_id={run_id})",
+                }
+            )
+        return tuple(rows)
+    except sqlite3.Error as exc:
+        return (_not_read(f"unreadable: {exc}"),)
+    finally:
+        adb.close()
+
+
+def _with_read_facts(conn: sqlite3.Connection, c: TriageCandidate) -> tuple[Dimension, ...]:
+    """``c``'s dimensions with the read-time facts attached: each ``source`` evidence row copied
+    with its ``form_field``, the ``reachability`` evidence extended by ``_analysis_facts``. Every
+    other field of every layer is as it was."""
+    memo: dict[tuple[str | None, str], dict[str, Any]] = {}
+    out = []
+    for d in c.dimensions:
+        if d.name == "source" and d.evidence:
+            rows = tuple(
+                {**r, "form_field": _form_field(conn, c.source_run_id, r.get("key"), memo)}
+                for r in d.evidence
+            )
+            out.append(replace(d, evidence=rows))
+        elif d.name == "reachability":
+            out.append(replace(d, evidence=(*d.evidence, *_analysis_facts(conn, c))))
+        else:
+            out.append(d)
+    return tuple(out)
 
 
 def _explain_in_run(
-    conn: sqlite3.Connection, evidence_ref: str, row: sqlite3.Row
+    conn: sqlite3.Connection, evidence_ref: str, row: sqlite3.Row, *, read_facts: bool = True
 ) -> CandidateExplanation:
     candidate = _candidate(conn, row, _nvram_wrapper_names(conn))
+    if read_facts:
+        candidate = replace(candidate, dimensions=_with_read_facts(conn, candidate))
     callsite_addr = callsite_abs_addr(evidence_ref)
     claims_does = (
         "present each dimension layer as an observed FACT about this candidate (controllability, "
@@ -3698,6 +3890,7 @@ def _explain_in_run(
         "judgment is yours;",
         "trace cross-function flow (who calls this function is not followed here);",
         "prove safety on a '?' layer — a '?' is a coverage gap, never 'safe'.",
+        *(_READ_FACTS_DOES_NOT if read_facts else ()),
     )
     return CandidateExplanation(
         candidate=candidate,

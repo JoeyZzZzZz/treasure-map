@@ -33,7 +33,7 @@ from treasure_map.version import UNKNOWN_VERSION, installed_commit
 if TYPE_CHECKING:
     from treasure_map.lib.atlas.models import RunRow
     from treasure_map.lib.config.config import Config
-    from treasure_map.lib.query import CandidateExplanation, TriageCandidate
+    from treasure_map.lib.query import CandidateExplanation, Dimension, TriageCandidate
 
 logger = logging.getLogger(__name__)
 
@@ -1282,6 +1282,32 @@ def _render_triage(
 _STATE_GLYPH = {"proven": "✓", "likely": "~", "structural": "~", "excluded": "✗", "unknown": "?"}
 
 
+def _read_fact_lines(d: Dimension) -> list[str]:
+    """One summary line per kind of read-time evidence row on layer ``d`` (form fields, network
+    imports, launch strings, an analysis.db that could not be read); none for a layer without
+    them. The rows themselves are in ``--json``."""
+    rows = [r for r in d.evidence if isinstance(r, dict)]
+    lines = []
+    fields = [r["form_field"] for r in rows if isinstance(r.get("form_field"), dict)]
+    if fields:
+        found = sum(1 for f in fields if f.get("match") is True)
+        lines.append(f"form fields: {found} true / {len(fields) - found} uncertain")
+    for r in rows:
+        if r.get("via") == "net_imports":
+            names = ", ".join(str(s.get("name")) for s in r.get("symbols") or ())
+            lines.append(f"network imports: {names}")
+    launch = [r for r in rows if r.get("via") == "rc_launch_string"]
+    if launch:
+        lines.append(
+            "launch strings: "
+            + ", ".join(f"{r.get('string')} @ {r.get('in_binary')}" for r in launch)
+        )
+    for r in rows:
+        if r.get("via") == "analysis_facts":
+            lines.append(f"analysis facts not read: {r.get('why')}")
+    return lines
+
+
 def _render_explain(ex: CandidateExplanation, *, as_json: bool) -> None:
     """Render one candidate's dimension layers, honest caveats, bounds, and verify checklist.
 
@@ -1312,6 +1338,7 @@ def _render_explain(ex: CandidateExplanation, *, as_json: bool) -> None:
                             "value": d.value,
                             "source": d.source,
                             "note": d.note,
+                            "evidence": list(d.evidence),
                         }
                         for d in ex.dimensions
                     ],
@@ -1352,6 +1379,8 @@ def _render_explain(ex: CandidateExplanation, *, as_json: bool) -> None:
         click.echo(f"  {glyph} {d.name:<18} = {d.value:<16} [{d.source}]")
         if d.note:
             click.echo(f"      {d.note}")
+        for line in _read_fact_lines(d):
+            click.echo(f"      {line}")
 
     click.echo("\nstructure:")
     click.echo(f"  source_class = {c.source_class}")

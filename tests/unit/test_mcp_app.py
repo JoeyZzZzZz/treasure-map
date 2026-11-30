@@ -1126,7 +1126,8 @@ def test_source_kind_defaults_unknown_and_no_regression(tmp_path: Path) -> None:
     assert ex["candidate"]["source_kind"] == "unknown"  # nested value agrees
     assert ex["candidate"]["entry_reach"] == "entry:web"
     assert "score" not in ex["candidate"]  # collapsed score gone; dimension layers replace it
-    assert {d["name"] for d in ex["candidate"]["dimensions"]}  # non-empty layer set
+    assert {d["name"] for d in ex["dimensions"]}  # non-empty layer set
+    assert "dimensions" not in ex["candidate"]  # listed once, at the top level
     cand = tools["list_candidates"](run_id="run_m")["candidates"][0]
     # compact row: source_kind unknown + no verdict -> controllability unknown:unknown (folded, not
     # a raw row field); the raw source_kind now lives on explain only.
@@ -1316,7 +1317,7 @@ def test_note_moves_from_list_to_explain(tmp_path: Path) -> None:
     )  # bare labels, no note dicts
     assert "note" not in cand  # the row carries no per-candidate note dump
     ex = tools["explain_candidate"]("run_m#fn1@cmd")
-    dims = [d for d in ex["candidate"]["dimensions"]]
+    dims = list(ex["dimensions"])
     assert any(d["note"] for d in dims)  # explain keeps the full per-dimension note
 
 
@@ -1356,7 +1357,7 @@ def test_explain_carries_param_source_with_unproven_note(tmp_path: Path) -> None
     # the compact list), so a drill-down never loses the "controllability UNPROVEN" caveat.
     tools = _tools(tmp_path)
     ex = tools["explain_candidate"]("run_m#fn1@cmd")
-    src = next(d for d in ex["candidate"]["dimensions"] if d["name"] == "source")
+    src = next(d for d in ex["dimensions"] if d["name"] == "source")
     assert src["value"] == "param" and src["state"] == "structural"  # a lead, never proven
     assert "UNPROVEN" in src["note"]
 

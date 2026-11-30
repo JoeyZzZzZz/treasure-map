@@ -471,6 +471,34 @@ def _fit_deltas(result: dict[str, Any], budget: int | None = None) -> dict[str, 
 _SINK_SUMMARY_READ_WITH = "get_sink_provenance(evidence_ref, sink_idx=<one of sink_idx>)"
 
 
+def _fit_form_field_rows(data: dict[str, Any], budget: int | None = None) -> dict[str, Any]:
+    """An explain_candidate answer over the response budget (or ``budget`` bytes) first gives up
+    the web_form_fields rows behind each ``source`` key's ``form_field``: every such key keeps its
+    ``match`` and ``reason`` and says in ``rows_withheld`` how many rows it held and which call
+    reads them (get_nvram_key_flow's ``web_settable.evidence`` is the same rows). Done before
+    ``_fit_sink_summary``, so these rows never cost the sink summary an entry. An answer within the
+    budget is returned as it is."""
+    limit = _RESPONSE_BYTE_BUDGET if budget is None else budget
+    if len(json.dumps(data)) <= limit:
+        return data
+    candidate = data.get("candidate")
+    run_id = candidate.get("source_run_id") if isinstance(candidate, dict) else None
+    for dim in data.get("dimensions") or ():
+        if not isinstance(dim, dict) or dim.get("name") != "source":
+            continue
+        for row in dim.get("evidence") or ():
+            field = row.get("form_field") if isinstance(row, dict) else None
+            if not isinstance(field, dict) or not isinstance(field.get("rows"), list):
+                continue
+            kept = {k: v for k, v in field.items() if k != "rows"}
+            kept["rows_withheld"] = {
+                "count": len(field["rows"]),
+                "read_with": f"get_nvram_key_flow(key={row.get('key')}, run_id={run_id})",
+            }
+            row["form_field"] = kept
+    return data
+
+
 def _fit_sink_summary(data: dict[str, Any], budget: int | None = None) -> dict[str, Any]:
     """An explain_candidate answer fitted to the response budget (or ``budget`` bytes) by its one
     field that grows with the function: ``sink_arg_provenance_summary`` (one entry per sink of
@@ -2386,9 +2414,11 @@ def make_tools(
         completeness), the lens caveats, the claim bounds, and where to verify — no score. When the
         ref carries a callsite address, the ``sink_arg_provenance_summary`` entry each dimension is
         read from is flagged ``is_candidate_callsite: true``; the flag is absent entirely for a
-        function-level anchor. An answer over the response budget withholds summary entries from
-        the end back (never the flagged one) and names them in
-        ``sink_arg_provenance_summary_withheld`` (count, sink_idx, read_with).
+        function-level anchor. An answer over the response budget first leaves out the form-field
+        rows behind each source key (``form_field.rows_withheld`` says how many and how to read
+        them), then withholds summary entries from the end back (never the flagged one) and names
+        them in ``sink_arg_provenance_summary_withheld`` (count, sink_idx, read_with). The layers
+        are listed once, in ``dimensions``.
 
         Returns a not-found record when no instance carries ``evidence_ref`` (no fabrication).
         Echoes the canonical ``resolved_run`` + inline ``run_lineage``: a ref anchors ONE
@@ -2418,6 +2448,10 @@ def make_tools(
         if ex is None:
             return {"found": False, "evidence_ref": evidence_ref, "atlas": str(atlas_path)}
         data = asdict(ex)
+        # The layers once, at the top level: ``candidate.dimensions`` is the same tuple, and
+        # writing it twice doubled the largest answers. Always left out, so a reader has one
+        # place to read them whatever the answer's size.
+        del data["candidate"]["dimensions"]
         data["found"] = True
         data["note"] = _DERIVED_SIGNAL_NOTE
         # This payload expands the candidate, so the raw form note reaches the reader as a bare
@@ -2443,7 +2477,7 @@ def make_tools(
         if run is not None:
             data["resolved_run"] = run.run_id
             data["run_lineage"] = _lineage_inline(run, _current)
-        return _fit_sink_summary(data)
+        return _fit_sink_summary(_fit_form_field_rows(data))
 
     def get_sink_provenance(
         evidence_ref: str,

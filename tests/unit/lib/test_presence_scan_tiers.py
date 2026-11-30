@@ -704,3 +704,42 @@ def test_the_scan_hand_off_is_refused_until_tier_1_is_done_then_carries_blocks_a
     assert f"## open item: `{t.refs['c1']}`" in text
     assert text.count("- status: awaiting human verification") == 2
     assert "vulnerab" not in text.lower()
+
+
+def test_the_scan_hand_off_opens_no_analysis_db_for_its_candidate_blocks(
+    tiered: Tiered, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """★ Each candidate block prints its layers' state and value alone, so building the hand-off
+    reads none of explain's read-time facts: with two findings blocked out, no run's analysis.db
+    is opened (``sqlite3.connect`` is counted at the module attribute, which ``ro_connect`` looks
+    up when it is called).
+
+    MUTATION (verified RED, 1 failed): drop ``read_facts=False`` from the block's explain -> each
+    block opens its run's analysis.db -> RED."""
+    import sqlite3
+    from urllib.parse import unquote, urlparse
+
+    t = tiered
+    call = _server(t)
+    _annotate(t, t.refs["c1"], "inconclusive")
+    _annotate(t, t.refs["c5"], "inconclusive")
+    _annotate(t, t.refs["f1"], "exploitable")
+    _annotate(t, t.refs["c3"], "suspicious")
+    assert call("start_scan_review", {"run_id": "runA"})["must_read_complete"] is True
+    analysis = {str(p.resolve()) for p in t.w.db_path.values()}
+    opened: list[str] = []
+    real = sqlite3.connect
+
+    def counted(database: Any, *a: Any, **kw: Any) -> sqlite3.Connection:
+        path = str(database)
+        if path.startswith("file:"):
+            path = unquote(urlparse(path).path)
+        if path in analysis or (path != ":memory:" and str(Path(path).resolve()) in analysis):
+            opened.append(path)
+        return real(database, *a, **kw)
+
+    monkeypatch.setattr(sqlite3, "connect", counted)
+    page = call("get_scan_handoff", {"run_id": "runA"})
+    assert "refused" not in page, page
+    assert page["findings"] == 2
+    assert opened == []

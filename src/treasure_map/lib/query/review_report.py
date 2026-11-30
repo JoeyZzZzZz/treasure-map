@@ -1535,7 +1535,9 @@ def _candidate_fact_lines(atlas: Any, ref: str) -> list[str]:
     from treasure_map.lib.query import explain_candidate as _explain  # noqa: PLC0415
 
     try:
-        ex = _explain(atlas, ref)
+        # These lines print each layer's state and value alone, so the read-time evidence rows
+        # (and the analysis.db they open) are not read: every block, on every page, would pay.
+        ex = _explain(atlas, ref, read_facts=False)
     except Exception as exc:  # noqa: BLE001 -- a cell that cannot be read states its reason
         return [_cell(_CANDIDATE, _unavailable(_short_error(exc)))]
     if ex is None:
