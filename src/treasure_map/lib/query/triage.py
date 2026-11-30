@@ -3800,8 +3800,11 @@ def _launch_string_refs(
     ``_LAUNCH_REFS_SHOWN`` ``{ref_at, ref_in_func, ref_in_func_addr}``, each the referencing
     instruction and the function holding it — NOT a launcher — with ``refs_count`` when more were
     resolved), or a ``refs_note`` saying why there are none: ``string_refs_not_exported`` (this
-    binary carries no string-reference export — UNKNOWN, never "unreferenced") or
-    ``no_resolved_dataref`` (it was exported and resolved none to this address)."""
+    binary carries no string-reference export — UNKNOWN, never "unreferenced"),
+    ``no_resolved_dataref`` (it was exported and resolved none to this address) or
+    ``unreadable: <error>`` (the table is there and could not be read — never "found none").
+    A database without the table is an older analysis.db: not exported, the row kept and every
+    other fact read as usual."""
     want = _addr_int(address)
     try:
         found = adb.execute(
@@ -3809,9 +3812,15 @@ def _launch_string_refs(
             "WHERE binary_id = ? AND string_value = ? ORDER BY ref_at, id",
             (binary_id, value),
         ).fetchall()
-    except sqlite3.Error:
+    except sqlite3.OperationalError as exc:
+        if "no such table" not in str(exc):
+            return {"refs_note": f"unreadable: {exc}"}
         found = []
-    here = [r for r in found if _addr_int(r["string_addr"]) == want]
+    except sqlite3.Error as exc:
+        return {"refs_note": f"unreadable: {exc}"}
+    # An address that does not parse pins no copy: it matches nothing (two unparsed addresses
+    # are not one address).
+    here = [] if want is None else [r for r in found if _addr_int(r["string_addr"]) == want]
     if here:
         out: dict[str, Any] = {
             "refs": [

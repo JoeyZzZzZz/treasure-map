@@ -421,11 +421,14 @@ def test_a_launch_string_carries_the_functions_that_reference_this_copy(tmp_path
     string's own address so a second copy at another address borrows nothing — a copy that was
     exported but resolved nothing to it says ``no_resolved_dataref``.
 
+    The two tables spell an address differently, as a scan writes them: ``strings.address``
+    zero-padded without ``0x``, ``string_refs.string_addr`` with ``0x`` and no padding.
+
     MUTATION (verified RED): skip the string_refs read (attach nothing) -> the refs go missing ->
     RED; drop the integer address match (take every ref of the value) -> the second copy borrows
-    them -> RED."""
+    them -> RED; compare the addresses as text -> no copy matches -> RED."""
     # start_svc has two copies in rc; four refs resolve to the 0x1000 copy alone.
-    strings = {RC: [("start_svc", "0x1000"), ("start_svc", "0x2000")]}
+    strings = {RC: [("start_svc", "00001000"), ("start_svc", "00002000")]}
     refs = {
         RC: [
             ("start_svc", "0x1000", f"0x{i:04x}", f"FUN_{i:08x}", f"0x{i:04x}") for i in range(1, 5)
@@ -433,8 +436,8 @@ def test_a_launch_string_carries_the_functions_that_reference_this_copy(tmp_path
     }
     ex = World(tmp_path, strings=strings, refs=refs).explain()
     rows = _reach_rows(ex, "rc_launch_string")
-    pinned = next(r for r in rows if r["address"] == "0x1000")  # the copy the refs resolve to
-    other = next(r for r in rows if r["address"] == "0x2000")  # the second copy, no ref here
+    pinned = next(r for r in rows if r["address"] == "00001000")  # the copy the refs resolve to
+    other = next(r for r in rows if r["address"] == "00002000")  # the second copy, no ref here
     assert pinned["refs"] == [
         {"ref_at": f"0x{i:04x}", "ref_in_func": f"FUN_{i:08x}", "ref_in_func_addr": f"0x{i:04x}"}
         for i in range(1, 4)
@@ -444,6 +447,31 @@ def test_a_launch_string_carries_the_functions_that_reference_this_copy(tmp_path
     assert other["read_with"] == (
         f"get_string_reference_anchors(text=start_svc, binary={RC}, run_id={RUN})"
     )
+
+
+def test_an_analysis_db_without_string_refs_keeps_the_row_and_reads_every_other_fact(
+    tmp_path: Path,
+) -> None:
+    """An older analysis.db with no ``string_refs`` table: the launch-string row is still there
+    with ``refs_note: string_refs_not_exported`` (unknown), ``net_imports`` reads as usual, and no
+    ``analysis_facts`` row says the database could not be read.
+
+    MUTATION (verified RED): drop the inner try around the string_refs read -> the missing table
+    escapes to the outer handler and the whole read becomes one not_read row -> RED."""
+    w = World(
+        tmp_path,
+        imports={SVC: [("recv", "decompiler")]},
+        strings={RC: [("start_svc", "00001000")]},
+    )
+    conn = sqlite3.connect(w.adb_path)
+    conn.execute("DROP TABLE string_refs")
+    conn.commit()
+    conn.close()
+    ex = w.explain()
+    (row,) = _reach_rows(ex, "rc_launch_string")
+    assert row["refs_note"] == "string_refs_not_exported" and "refs" not in row
+    assert [s["name"] for s in _reach_rows(ex, "net_imports")[0]["symbols"]] == ["recv"]
+    assert _reach_rows(ex, "analysis_facts") == []
 
 
 @pytest.mark.parametrize(
@@ -509,7 +537,7 @@ def _full_world(tmp_path: Path) -> World:
         keys=[_key("ssid"), _key("token")],
         fields=[(RUN, "ssid"), (RUN, "other")],
         imports={SVC: [("recv", "decompiler")]},
-        strings={RC: [("start_svc", "0x1000")]},
+        strings={RC: [("start_svc", "00001000")]},  # spelled as a scan writes each table
         refs={RC: [("start_svc", "0x1000", "0x43a60", "FUN_00043a60", "0x43a00")]},
     )
 
