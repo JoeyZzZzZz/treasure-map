@@ -1678,9 +1678,11 @@ def test_writer_without_a_sink_anchor_keeps_the_unscoped_reading() -> None:
     assert _dim_writer(fe, None).value == "located"
 
 
-def test_writer_via_wrapper_is_decided_before_any_scoping() -> None:
-    """The wrapper early-return is unchanged and anchor-independent: the value is forwarded one hop,
-    so which record the anchor would have selected does not arise.
+def test_writer_via_wrapper_without_an_own_record_address_is_decided_before_any_scoping() -> None:
+    """A wrapper-forwarded sink with no address of its own record (every format / path wrapper, a
+    command wrapper ref without an offset) reads ``via_wrapper`` whatever the anchor: no record is
+    the candidate's own, so which record the anchor would have selected does not arise. (A command
+    wrapper WITH its own record reads it — see test_wrapper_own_record.py.)
 
     MUTATION (must go RED): disable the wrapper early-return so the record scan decides first."""
     from treasure_map.lib.query.triage import _dim_writer

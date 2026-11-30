@@ -26,7 +26,11 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from treasure_map.lib.callsite_ref import callsite_abs_addr
+from treasure_map.lib.callsite_ref import (
+    callsite_abs_addr,
+    ref_suffix_parts,
+    wrapper_call_abs_addr,
+)
 from treasure_map.lib.fmt_spec import arity as fmt_arity
 from treasure_map.lib.fmt_spec import conversions as fmt_conversions
 from treasure_map.lib.pattern.extractor_names import REGISTRY as _EXTRACTOR_NAMES
@@ -369,6 +373,24 @@ def _record_addr(rec: dict[str, Any]) -> int | None:
         return int(addr, 16)
     except ValueError:
         return None
+
+
+def _own_record_addr(evidence_ref: str | None) -> int | None:
+    """The address of the provenance record this candidate's own readings come from: the sink
+    call for a direct class; for ``cmd_via_wrapper``, the call to the wrapper (the def-use pass
+    records that call as a stand-in sink, its ``sink`` the wrapped sink). None otherwise.
+
+    ★ The class gate lives HERE and nowhere else. A format or path wrapper has no record of its
+    own — the def-use pass records no call to their wrapper, and the format records it recovers
+    carry no ``sink_addr`` — so an address for them would close the controllability constant exit
+    on records that were never about their call (``_anchor_missed`` guard (c)). The dimensions and
+    the two ``is_candidate_callsite`` flags read this; the readers outside them (the nvram key,
+    ``source_origin``) keep ``callsite_abs_addr``."""
+    addr = callsite_abs_addr(evidence_ref)
+    if addr is not None:
+        return addr
+    parts = ref_suffix_parts(evidence_ref)  # None for a legacy / name-anchored ref
+    return wrapper_call_abs_addr(evidence_ref) if parts and parts[0] == "cmd_via_wrapper" else None
 
 
 def _own_callsite_records(
@@ -998,10 +1020,13 @@ def _sink_provenance_summary(
     budget). One compact dict per sink: idx / name / addr / kind / resolved / writer_count? /
     nearest_dominating_writer?. A surfaced fact only — never a verdict, never a score input.
 
-    When ``callsite_addr`` is given (the candidate's ref carried an address), each entry gains
+    When ``callsite_addr`` is given (the address of the candidate's own record from
+    ``_own_record_addr``: its sink call, or for a command wrapper the call to the wrapper), each
+    entry gains
     ``is_candidate_callsite``: True on the one record that is this candidate's own sink (anchored
     sink name AND matching address) — the record its per-dimension readings are taken from. The key
-    is omitted entirely for a function-level candidate (``callsite_addr`` None)."""
+    is omitted entirely for a candidate with no such address (a function-level ref, a format or
+    path wrapper)."""
     out: list[dict[str, Any]] = []
     for rec in _sink_provenance_records(flow_evidence):
         prov = rec.get("provenance")
@@ -1153,16 +1178,21 @@ def get_sink_provenance(
     sink_anchor = row[1]
     callsite_addr = callsite_abs_addr(evidence_ref)
 
+    # The record the candidate's dimensions are read from — for a command wrapper the call to the
+    # wrapper, which callsite_addr cannot name. Used for the flag alone: source_origin below keeps
+    # callsite_addr.
+    own_addr = _own_record_addr(evidence_ref)
+
     def _marked(rec: dict[str, Any]) -> dict[str, Any]:
         # Present the record, then — only for an addressed candidate — flag the ONE record that is
         # this candidate's own callsite. _present_record returns the input unchanged when the
         # provenance is not a dict, so copy before adding the key rather than mutate the stored rec.
         shown = _present_record(rec, dominating_only=dominating_only)
-        if callsite_addr is None:
+        if own_addr is None:
             return shown
         shown = dict(shown)
         shown["is_candidate_callsite"] = (
-            rec.get("sink") == sink_anchor and _record_addr(rec) == callsite_addr
+            rec.get("sink") == sink_anchor and _record_addr(rec) == own_addr
         )
         return shown
 
@@ -2487,9 +2517,22 @@ def _dim_writer(
     to the writers of THIS callsite only (``callsite_addr``), so one call to a sink is never read as
     ``located`` off a constant sibling call to the same sink; a function-level ref keeps the
     by-name scope. Not ``_scoped_records``: its liberal fallback is right for controllability and
-    wrong here (see that pair's docstrings)."""
+    wrong here (see that pair's docstrings).
+
+    A wrapper-forwarded sink reads ``via_wrapper`` UNLESS the candidate has a record of its own (an
+    address, an anchor, and a record at that address): a command wrapper's call is recorded as a
+    stand-in sink, so its writer is read off that record like any direct call's. ★ The "no record
+    of its own -> via_wrapper" half is load-bearing, not a fallback for tidiness: without it a
+    format wrapper (no address) would fall to the by-name scope and read the hunt's recovered
+    format-string record — constant, with no varargs — as a ``located`` writer, which says nothing
+    about the varargs the danger rides on; and a command wrapper with no record of its own would
+    borrow a sibling call's writer."""
     flow_evidence = _as_evidence(flow_evidence)  # parsed once for both readers
-    if _flow_path_obj(flow_evidence).get("sink_via_wrapper"):
+    if _flow_path_obj(flow_evidence).get("sink_via_wrapper") and (
+        callsite_addr is None
+        or not sink_anchor
+        or not _writer_scoped_records(flow_evidence, sink_anchor, callsite_addr=callsite_addr)
+    ):
         return Dimension(
             "writer",
             "proven",
@@ -2809,9 +2852,10 @@ def _candidate_in_run(
     sink_class = row["sink_class"]
     blocking = row["blocking_mechanism"]
     sink_anchor = row["sink_anchor"]
-    # The sink address this candidate's ref names (None for a function-level / degraded ref), so
-    # every provenance read below is scoped to THIS callsite rather than every call to the same sink
-    # in the function.
+    # The sink address this candidate's ref names (None for a function-level / degraded ref and for
+    # every wrapper class), so the nvram-key reads below are scoped to THIS callsite rather than
+    # every call to the same sink in the function. The dimensions read _own_record_addr instead,
+    # which also names a command wrapper's own record.
     callsite_addr = callsite_abs_addr(row["evidence_ref"])
     # The resolved nvram key for the source_writability layer: a recognized nvram accessor — a
     # direct getter (NVRAM_GETTERS) OR an analyzer thin wrapper (wrapper_names) — first, else the
@@ -2870,7 +2914,10 @@ def _candidate_in_run(
             sink_anchor=sink_anchor,
             wrapper_names=wrapper_names,
             string_keyed_edges=string_keyed_edges,
-            callsite_addr=callsite_addr,
+            # The dimensions read the candidate's OWN record — for a command wrapper the call to
+            # the wrapper, which callsite_addr (None for every wrapper class) cannot name. The two
+            # nvram-key readers above keep callsite_addr.
+            callsite_addr=_own_record_addr(row["evidence_ref"]),
             function_origin=_row_get(row, "function_origin"),
         ),
     )
@@ -3979,11 +4026,13 @@ def _explain_in_run(
         sink_impact=candidate.dim("sink_impact").value,
         controllability_labeled=state_value_label(candidate.dim("controllability")),
         sink_impact_labeled=state_value_label(candidate.dim("sink_impact")),
+        # Flags the record the dimensions were read from (for a command wrapper, the call to the
+        # wrapper); source_origin below keeps the ref's sink address.
         sink_arg_provenance_summary=_sink_provenance_summary(
             conn,
             _row_get(row, "flow_evidence"),
             sink_anchor=_row_get(row, "sink_anchor"),
-            callsite_addr=callsite_addr,
+            callsite_addr=_own_record_addr(evidence_ref),
         ),
         source_origin=source_origin(
             conn,
