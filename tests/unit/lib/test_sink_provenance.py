@@ -766,6 +766,28 @@ def test_get_sink_provenance_marks_candidate_callsite_end_to_end(tmp_path: Path)
         conn.close()
 
 
+def test_get_sink_provenance_flags_by_sink_name_as_well_as_address(tmp_path: Path) -> None:
+    """A record of another sink at the candidate's own address is not its callsite: the flag needs
+    the anchored sink's name too, in the paged answer and the one-record answer alike.
+
+    MUTATION (verified RED, ``1 failed``): compare the address alone in get_sink_provenance's
+    ``_marked`` -> the popen record at the same address is flagged as well."""
+    prov = [
+        {"sink": sink, "sink_idx": i, "sink_addr": "0x401000", "provenance": {"kind": "constant"}}
+        for i, sink in enumerate(("system", "popen"))
+    ]
+    ref = _addr_ref(0x400000, 0x401000)
+    conn = open_atlas(_seed(tmp_path, ref=ref, provenance=prov))
+    try:
+        paged = [r["is_candidate_callsite"] for r in get_sink_provenance(conn, ref)["records"]]
+        single = [
+            get_sink_provenance(conn, ref, i)["record"]["is_candidate_callsite"] for i in (0, 1)
+        ]
+    finally:
+        conn.close()
+    assert paged == single == [True, False]
+
+
 def test_get_sink_provenance_adds_no_flag_for_a_function_level_ref(tmp_path: Path) -> None:
     """Baseline. A function-level ref leaves the records byte-identical — no new key."""
     prov = [

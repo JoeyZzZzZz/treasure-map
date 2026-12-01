@@ -2414,11 +2414,11 @@ def make_tools(
         completeness), the lens caveats, the claim bounds, and where to verify — no score. When the
         ref carries a callsite address, the ``sink_arg_provenance_summary`` entry each dimension is
         read from is flagged ``is_candidate_callsite: true``; the flag is absent entirely for a
-        function-level anchor. An answer over the response budget first leaves out the form-field
-        rows behind each source key (``form_field.rows_withheld`` says how many and how to read
-        them), then withholds summary entries from the end back (never the flagged one) and names
-        them in ``sink_arg_provenance_summary_withheld`` (count, sink_idx, read_with). The layers
-        are listed once, in ``dimensions``.
+        function-level anchor or a format/path wrapper. An answer over the response budget first
+        leaves out the form-field rows behind each source key (``form_field.rows_withheld`` says
+        how many and how to read them), then withholds summary entries from the end back (never the
+        flagged one) and names them in ``sink_arg_provenance_summary_withheld`` (count, sink_idx,
+        read_with). The layers are listed once, in ``dimensions``.
 
         Returns a not-found record when no instance carries ``evidence_ref`` (no fabrication).
         Echoes the canonical ``resolved_run`` + inline ``run_lineage``: a ref anchors ONE
@@ -2505,7 +2505,7 @@ def make_tools(
         already carry the per-sink detail. When the ref carries a callsite address, the one record
         that is this candidate's own callsite — the record its dimension readings come from — is
         flagged ``is_candidate_callsite: true``; the flag is absent entirely for a function-level
-        anchor (every other record stays exactly as before).
+        anchor or a format/path wrapper (every other record stays exactly as before).
 
         Without ``sink_idx`` the records come in pages: ``limit`` (1-200, default 100) records
         from ``offset`` (default 0), in their stored order, with ``total_records`` and

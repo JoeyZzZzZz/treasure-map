@@ -18,7 +18,7 @@ from __future__ import annotations
 import importlib
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -471,6 +471,66 @@ def test_an_analysis_db_without_string_refs_keeps_the_row_and_reads_every_other_
     (row,) = _reach_rows(ex, "rc_launch_string")
     assert row["refs_note"] == "string_refs_not_exported" and "refs" not in row
     assert [s["name"] for s in _reach_rows(ex, "net_imports")[0]["symbols"]] == ["recv"]
+    assert _reach_rows(ex, "analysis_facts") == []
+
+
+def _lose_a_string_refs_column(adb: Path) -> None:
+    """``string_refs`` without the ``ref_at`` column the read selects (an OperationalError that is
+    not "no such table")."""
+    conn = sqlite3.connect(adb)
+    conn.execute("ALTER TABLE string_refs RENAME COLUMN ref_at TO ref_at_old")
+    conn.commit()
+    conn.close()
+
+
+def _corrupt_string_refs(adb: Path) -> None:
+    """Overwrite the pages ``string_refs`` and its indexes start on, and no other table's (a
+    DatabaseError that is not an OperationalError)."""
+    conn = sqlite3.connect(adb)
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    (size,) = conn.execute("PRAGMA page_size").fetchone()
+    pages = [
+        r[0]
+        for r in conn.execute(
+            "SELECT rootpage FROM sqlite_master WHERE tbl_name = 'string_refs' AND rootpage > 0"
+        )
+    ]
+    conn.close()
+    assert pages
+    with adb.open("r+b") as fh:
+        for page in pages:
+            fh.seek((page - 1) * size)
+            fh.write(b"\xff" * size)
+
+
+@pytest.mark.parametrize(
+    ("damage", "error"),
+    [
+        pytest.param(_lose_a_string_refs_column, "no such column: ref_at", id="missing_column"),
+        pytest.param(_corrupt_string_refs, "database disk image is malformed", id="corrupt_page"),
+    ],
+)
+def test_a_string_refs_table_that_cannot_be_read_says_unreadable(
+    tmp_path: Path, damage: Callable[[Path], None], error: str
+) -> None:
+    """``string_refs`` is there but cannot be read: the launch-string row stays and says
+    ``unreadable: <error>`` — never "not exported" or "none resolved", which are answers about a
+    table that was read. Every other fact reads as usual.
+
+    MUTATION (verified RED, ``1 failed`` each): in ``_launch_string_refs``, set ``found = []``
+    instead of returning the note — in the OperationalError branch -> missing_column; in the
+    sqlite3.Error branch -> corrupt_page."""
+    w = World(
+        tmp_path,
+        imports={SVC: [("recv", "decompiler")]},
+        strings={RC: [("start_svc", "00001000")]},
+        refs={RC: [("start_svc", "0x1000", "0x10", "FUN_00000010", "0x10")]},
+    )
+    damage(w.adb_path)
+    ex = w.explain()
+    rows = _reach_rows(ex, "rc_launch_string")
+    assert [(r.get("refs_note"), "refs" in r) for r in rows] == [(f"unreadable: {error}", False)]
+    assert [s["name"] for r in _reach_rows(ex, "net_imports") for s in r["symbols"]] == ["recv"]
     assert _reach_rows(ex, "analysis_facts") == []
 
 

@@ -870,6 +870,21 @@ RENAMES = (
 )
 # Sentences rewritten on purpose, each with why.
 REPLACED = {
+    "explain_candidate": {
+        "When the ref carries a callsite address, the ``sink_arg_provenance_summary`` entry each "
+        "dimension is read from is flagged ``is_candidate_callsite: true``; the flag is absent "
+        "entirely for a function-level anchor.": (
+            "a format or path wrapper has no flag either; the sentence says so"
+        ),
+    },
+    "get_sink_provenance": {
+        "When the ref carries a callsite address, the one record that is this candidate's own "
+        "callsite — the record its dimension readings come from — is flagged "
+        "``is_candidate_callsite: true``; the flag is absent entirely for a function-level "
+        "anchor (every other record stays exactly as before).": (
+            "a format or path wrapper has no flag either; the sentence says so"
+        ),
+    },
     "annotate_diff_batch": {
         "Only those seven keys — a stray key fails that item, named.": (
             "an item takes change_kind and one_sided_characterized too now: nine keys"
