@@ -162,16 +162,18 @@ COVERAGE_NOTE = (
 )
 
 
-# The run whose evidence a web_settable reading may use, when the caller did not name one: set by
-# ``run_scope`` around the reading of ONE candidate, so another firmware's front end can never make
-# this one's key read user-settable. None (no scope) reads the whole atlas, as before.
+# The run whose evidence a web_settable reading may use, when the caller did not name one, and the
+# run whose tables ``source_origin`` (triage) marks names by: set by ``run_scope`` around the
+# reading of ONE candidate, so another firmware's front end can never make this one's key read
+# user-settable, or mark its names. None (no scope) reads the whole atlas, as before.
 _RUN_SCOPE: ContextVar[str | None] = ContextVar("web_settable_run", default=None)
 
 
 @contextmanager
 def run_scope(run_id: str | None) -> Iterator[None]:
     """Inside the block, ``_web_settable`` reads only ``run_id``'s front-end fields, back-end keys
-    and router defaults."""
+    and router defaults, and ``source_origin`` (triage) marks a name only when ``run_id``'s own
+    form fields or nvram defaults have it."""
     token = _RUN_SCOPE.set(run_id)
     try:
         yield

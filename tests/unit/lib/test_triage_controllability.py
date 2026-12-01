@@ -1105,6 +1105,131 @@ def test_proven_controllable_not_regressed_by_likely_tier(tmp_path: Path) -> Non
     assert (d.state, d.value) == ("proven", "controllable")  # proven wins over likely
 
 
+# ── the proven and the likely key readers read one set of sources ──
+#
+# A key that rises from router_defaults membership ('likely') to a front x back cross ('yes') must
+# take its candidate up, never down: both readers see the same sources, with the same joined key.
+
+
+def _read_with_key(
+    tmp_path: Path, provenance: dict[str, object], key: str, *, default: bool, field: str | None
+) -> tuple[str, str, str]:
+    """(state, value, source) of the controllability of one system() candidate. ``key`` is a
+    back-end key; ``default``: it is a router_defaults member (when False the table holds another
+    key, so "not a member" is a definite answer); ``field``: an editable form field, if any."""
+    tmp_path.mkdir(exist_ok=True)
+    conn = _atlas(tmp_path)
+    add_nvram_flow_rows(conn, [NvramFlowRow("run_1", key, "constant", "httpd", "load_cfg", "read")])
+    _seed_default(conn, key if default else "unrelated_key")
+    if field is not None:
+        add_web_form_field_rows(conn, [WebFormFieldRow("run_1", field, "Demo.asp", "input")])
+    ref = _inst(
+        conn,
+        _pattern(conn, "fp_one_set"),
+        sink_anchor="system",
+        flow_evidence={
+            "sink_arg_provenance": [{"sink": "system", "sink_idx": 0, "provenance": provenance}]
+        },
+        source_kind="unknown",
+    )
+    d = _find(triage(conn), ref).dim("controllability")
+    conn.close()
+    return d.state, d.value, d.source
+
+
+_JOINED_KEY_READ: dict[str, object] = {
+    "kind": "call_return",
+    "callee": "nvram_pf_get",
+    "const_args": ["wl0_", "demo"],
+    "const_args_by_pos": {"0": "wl0_", "1": "demo"},
+    "arg_count": 2,
+}
+
+
+@pytest.mark.parametrize("in_writer", [False, True], ids=["sink_arg", "writer_vararg"])
+@pytest.mark.parametrize("default", [True, False], ids=["in_defaults", "not_in_defaults"])
+def test_a_joined_key_reads_proven_once_its_form_field_exists(
+    tmp_path: Path, default: bool, in_writer: bool
+) -> None:
+    """A composite accessor's key is its prefix + name joined: ``wl0_`` + ``demo`` reads
+    ``wl0_demo``, whose form field is ``wl_demo``. Neither half is a key of its own. Without the
+    field the candidate is likely-controllable when the key is a router_defaults member and unknown
+    when it is not; with it, proven-controllable either way, named by the joined key — whether the
+    read is the sink argument itself or a writer's vararg.
+
+    MUTATION (verified RED, ``4 failed``): drop ``_nvram_key_from_source(source)`` from the keys
+    ``_source_web_settable_key`` tries -> a member key falls from likely to unknown once its field
+    exists, and a non-member key stays unknown."""
+    prov = _JOINED_KEY_READ
+    if in_writer:
+        va = {"pos": 2, "spec": "%s", "source": _JOINED_KEY_READ}
+        prov = {"kind": "stack_buf", "writers": [_writer("cmd %s", [va], dominates=True)]}
+    before = _read_with_key(tmp_path / "before", prov, "wl0_demo", default=default, field=None)
+    after = _read_with_key(tmp_path / "after", prov, "wl0_demo", default=default, field="wl_demo")
+    assert before[:2] == (("likely", "controllable") if default else ("unknown", "unknown"))
+    assert after[:2] == ("proven", "controllable")
+    assert "'wl0_demo'" in after[2]
+
+
+@pytest.mark.parametrize("field", [None, "demo_key"], ids=["no_field", "field"])
+@pytest.mark.parametrize("default", [True, False], ids=["in_defaults", "not_in_defaults"])
+@pytest.mark.parametrize("first", ["literal", "param"])
+def test_a_vararg_the_format_does_not_consume_never_decides(
+    tmp_path: Path, first: str, default: bool, field: str | None
+) -> None:
+    """``sprintf(buf, "cmd %s", X, nvram_get("demo_key"))``: the format consumes X alone, so the
+    command is X's. It reads proven:constant when X is a literal and unknown when X is a parameter,
+    whether or not ``demo_key`` is a router_defaults member or has a form field.
+
+    MUTATIONS (verified RED): (1) ``_judged_sources`` takes every vararg -> the likely reader
+    promotes on the extra one (``2 failed``: a member key with no field); (2) the same, and the
+    likely reader also takes a 'yes' key -> every combination with a field promotes too
+    (``6 failed``)."""
+    varargs = [
+        _const_va("eth0") if first == "literal" else _param_va(),
+        _getter_vararg("demo_key", callee="nvram_get"),
+    ]
+    got = _read_with_key(
+        tmp_path,
+        {"kind": "stack_buf", "writers": [_writer("cmd %s", varargs, dominates=True)]},
+        "demo_key",
+        default=default,
+        field=field,
+    )
+    want = ("proven", "constant") if first == "literal" else ("unknown", "unknown")
+    assert got[:2] == want
+
+
+def test_the_named_web_settable_keys_leave_out_an_unconsumed_vararg(tmp_path: Path) -> None:
+    """The keys a proven reading names are the ones the verdict judged: ``rpt_comment``, which the
+    format consumes, and not ``flt_rule_t``, an extra vararg that is just as web-settable.
+
+    MUTATION (verified RED, ``1 failed``): ``_web_settable_keys_reaching_sink`` walks every vararg
+    of the judged writers instead of ``_judged_sources`` -> both keys are named."""
+    conn = _atlas(tmp_path)
+    varargs = [_getter_vararg("rpt_comment"), _getter_vararg("flt_rule_t")]
+    ev = _stack_buf_prov("system", varargs)
+    try:
+        assert _web_settable_keys_reaching_sink(conn, json.dumps(ev), "system") == ["rpt_comment"]
+    finally:
+        conn.close()
+
+
+def test_a_consumed_key_reads_likely_then_proven(tmp_path: Path) -> None:
+    """The control for the two tests above: a single key the format does consume is
+    likely-controllable from router_defaults membership, and proven-controllable once its form
+    field exists."""
+    va = _getter_vararg("demo_key", callee="nvram_get")
+    prov: dict[str, object] = {
+        "kind": "stack_buf",
+        "writers": [_writer("cmd %s", [va], dominates=True)],
+    }
+    before = _read_with_key(tmp_path / "before", prov, "demo_key", default=True, field=None)
+    after = _read_with_key(tmp_path / "after", prov, "demo_key", default=True, field="demo_key")
+    assert before[:2] == ("likely", "controllable")
+    assert after[:2] == ("proven", "controllable")
+
+
 # ── detector B iron law: a string-keyed edge is a KEY LEAD, never a reachability grant ──
 
 

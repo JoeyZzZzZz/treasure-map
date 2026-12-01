@@ -36,8 +36,10 @@ from treasure_map.lib.fmt_spec import conversions as fmt_conversions
 from treasure_map.lib.pattern.extractor_names import REGISTRY as _EXTRACTOR_NAMES
 from treasure_map.lib.pattern.sink_vocabulary import CMD, FMT_STRING, PATH_SINK
 from treasure_map.lib.query.nvram import (
+    _RUN_SCOPE,
     _frontend_evidence,
     _frontend_settable,
+    _scoped,
     _web_settable,
     run_scope,
 )
@@ -453,7 +455,7 @@ def _classify_source(conn: sqlite3.Connection, source: Any, spec: Any = None) ->
       'unknown' (a constant pointer whose pointee is unknown; no spec -> cannot disambiguate).
     - call_return: dispatched through the EXTENSIBLE classifier registry (see
       _CALL_RETURN_CLASSIFIERS). This phase the registry carries ONE controllable class — a
-      WEB-SETTABLE nvram key in const_args (SaTC cross, getter-name-agnostic) — plus a constant
+      WEB-SETTABLE nvram key (SaTC cross; see _source_web_settable_key) — plus a constant
       value-forwarding copy. An UNCLASSIFIED call_return (getpid, an unknown FUN_, a getenv/recv a
       a FUTURE class will cover) -> 'unknown': NEITHER proven constant NOR proven controllable, it
       falls through to the source_kind chain honestly. This is the de-optimism: an arbitrary
@@ -481,17 +483,25 @@ def _classify_source(conn: sqlite3.Connection, source: Any, spec: Any = None) ->
 
 
 def _source_web_settable_key(conn: sqlite3.Connection, source: Any) -> str | None:
-    """The FIRST web_settable='yes' key among a call_return source's const_args, else None.
+    """The FIRST web_settable='yes' key of a call_return source: one of its const_args, or the
+    key its accessor joins from two of them (prefix + name). None when there is none.
 
     Getter-name-AGNOSTIC: the SaTC cross (front-end editable x back-end nvram key) decides, so a
     custom getter wrapper — not in any known getter list — still yields its web-settable key. This
     is why the single verdict sees keys the old NVRAM_GETTERS-gated path missed."""
     if not isinstance(source, dict) or source.get("kind") != "call_return":
         return None
-    for k in source.get("const_args") or []:
+    for k in (*(source.get("const_args") or []), _nvram_key_from_source(source)):
         if isinstance(k, str) and k and _web_settable(conn, k).get("web_settable") == "yes":
             return k
     return None
+
+
+def _consumed_varargs(fmt: Any, varargs: Any) -> list[Any]:
+    """The varargs a writer's constant format consumes (all of them when it has none). An extra
+    one never reaches the buffer (see ``_trim_writer_varargs``)."""
+    values: list[Any] = varargs if isinstance(varargs, list) else []
+    return values[: _fmt_arity(fmt)] if isinstance(fmt, str) else values
 
 
 # ── the EXTENSIBLE call_return source-classification registry (⑦) ──────────────────────────────
@@ -505,8 +515,9 @@ def _source_web_settable_key(conn: sqlite3.Connection, source: Any) -> str | Non
 
 
 def _cr_web_settable_nvram(conn: sqlite3.Connection, source: dict[str, Any]) -> str | None:
-    """Class #1: a const_args key that is web_settable='yes' -> controllable. The
-    getter's identity does not matter — the SaTC cross decides."""
+    """Class #1: a const_args key, or the key a composite accessor joins from two of them, that is
+    web_settable='yes' -> controllable. The SaTC cross decides; which getter read a const_args key
+    does not matter (only a known composite accessor joins two)."""
     return "controllable" if _source_web_settable_key(conn, source) is not None else None
 
 
@@ -535,7 +546,7 @@ def _writer_args_class(conn: sqlite3.Connection, fmt: Any, varargs: Any) -> str:
     'unknown'. Precedence controllable > unknown > const."""
     varargs = varargs if isinstance(varargs, list) else []
     arity = _fmt_arity(fmt) if isinstance(fmt, str) else len(varargs)
-    considered = varargs[:arity] if isinstance(fmt, str) else varargs
+    considered = _consumed_varargs(fmt, varargs)
     classes = [
         _classify_source(
             conn,
@@ -650,6 +661,23 @@ def _judged_writers(prov: dict[str, Any]) -> list[dict[str, Any]]:
     writers = [w for w in (prov.get("writers") or []) if isinstance(w, dict)]
     dominating = [w for w in writers if w.get("dominates_sink")]
     return dominating if dominating else writers
+
+
+def _judged_sources(prov: dict[str, Any]) -> list[Any]:
+    """The value sources that can make a record controllable: the call_return itself, or for a
+    stack_buf the consumed varargs of its judged writers. The proven and the likely key readers
+    both read this list, so a key the likely reader sees is one the proven reader sees too (not
+    the reverse: the proven reader asks nothing about the getter)."""
+    if prov.get("kind") == "call_return":
+        return [prov]
+    if prov.get("kind") != "stack_buf":
+        return []
+    return [
+        va.get("source")
+        for w in _judged_writers(prov)
+        for va in _consumed_varargs(w.get("fmt"), w.get("varargs"))
+        if isinstance(va, dict)
+    ]
 
 
 def _other_reaching_writers(prov: dict[str, Any]) -> list[dict[str, Any]]:
@@ -945,13 +973,9 @@ def _web_settable_keys_reaching_sink(
     for rec in _scoped_records(flow_evidence, sink_anchor, callsite_addr=callsite_addr):
         prov = rec.get("provenance")
         prov = prov if isinstance(prov, dict) else {}
-        add(_source_web_settable_key(conn, prov))
-        # Only DOMINATING writers reach the sink (same filter as the verdict, _judged_writers) — so
-        # the note never names a key sitting in a non-dominating branch the verdict already ignored.
-        for w in _judged_writers(prov):
-            for va in w.get("varargs") or []:
-                if isinstance(va, dict):
-                    add(_source_web_settable_key(conn, va.get("source")))
+        # The same sources the verdict judges — so the note never names a key it ignored.
+        for source in _judged_sources(prov):
+            add(_source_web_settable_key(conn, source))
     return out
 
 
@@ -966,17 +990,20 @@ def _likely_settable_keys_reaching_sink(
     """nvram keys reaching the anchored sink argument that are web_settable=='likely' (an
     in_router_defaults member — the middle tier below a proven SaTC 'yes').
 
-    Two gates, both DELIBERATELY narrower than the proven 'yes' path (``_source_web_settable_key``,
-    which is getter-agnostic because a front-end x back-end cross is a hard fact on any const
-    string):
-      1. GETTER/WRAPPER-gated. 'likely' is only router_defaults membership — a weaker signal that
-         includes read-only internal keys — so it is trusted ONLY for a key genuinely READ from
-         nvram (a direct getter or an analyzer thin wrapper, via ``_nvram_key_from_source``),
-         never any const literal that merely happens to sit in router_defaults. This gate is
-         exactly what the front-end cross's wrapper attribution buys: without it the likely tier
-         could not tell an nvram read from an incidental string.
-      2. DOMINANCE-filtered (``_judged_writers``, the SAME filter as the verdict): a likely key in a
-         non-dominating branch flows to a different sink and must not light this one.
+    Reads the same sources as the proven 'yes' path (``_judged_sources``): only DOMINATING writers
+    (a likely key in a non-dominating branch flows to a different sink) and only the varargs their
+    format consumes. So a key that rises from 'likely' to 'yes' takes the candidate from
+    likely-controllable to proven-controllable, never down to unknown.
+
+    One gate is DELIBERATELY narrower than that path (``_source_web_settable_key`` is
+    getter-agnostic on each const string, because a front-end x back-end cross is a hard fact):
+    this one is GETTER/WRAPPER-gated. 'likely' is only router_defaults membership — a weaker
+    signal that includes read-only internal keys — so it is trusted ONLY for a key genuinely READ
+    from nvram (a direct getter or an analyzer thin wrapper, via ``_nvram_key_from_source``),
+    never any const literal that merely happens to sit in router_defaults. This gate is exactly
+    what the front-end cross's wrapper attribution buys: without it the likely tier could not
+    tell an nvram read from an incidental string.
+
     Order-preserving, deduped. Empty when nothing qualifies (the caller then falls through the
     controllability chain — never a false 'safe')."""
     out: list[str] = []
@@ -991,11 +1018,8 @@ def _likely_settable_keys_reaching_sink(
     for rec in _scoped_records(flow_evidence, sink_anchor, callsite_addr=callsite_addr):
         prov = rec.get("provenance")
         prov = prov if isinstance(prov, dict) else {}
-        consider(prov)
-        for w in _judged_writers(prov):
-            for va in w.get("varargs") or []:
-                if isinstance(va, dict):
-                    consider(va.get("source"))
+        for source in _judged_sources(prov):
+            consider(source)
     return out
 
 
@@ -1166,7 +1190,7 @@ def get_sink_provenance(
     ``sink_idx``: the per-sink def-use detail lives in ``records``, while the candidate-level origin
     sits beside them, and never belongs to a sibling sink."""
     row = conn.execute(
-        "SELECT flow_evidence, sink_anchor FROM instance WHERE evidence_ref = ? "
+        "SELECT flow_evidence, sink_anchor, source_run_id FROM instance WHERE evidence_ref = ? "
         "ORDER BY instance_id LIMIT 1",
         (evidence_ref,),
     ).fetchone()
@@ -1199,13 +1223,14 @@ def get_sink_provenance(
     # The origin fragments, alongside the records rather than inside them: a record says what the
     # def-use pass saw at the sink, an origin says where that value came from. Read-time and
     # derived — this call stores nothing and the controllability verdict never sees it.
-    origin = source_origin(
-        conn,
-        row[0],
-        sink_anchor=sink_anchor,
-        wrapper_names=_nvram_wrapper_names(conn),
-        callsite_addr=callsite_addr,
-    )
+    with run_scope(row[2]):
+        origin = source_origin(
+            conn,
+            row[0],
+            sink_anchor=sink_anchor,
+            wrapper_names=_nvram_wrapper_names(conn),
+            callsite_addr=callsite_addr,
+        )
     if sink_idx is None:
         from treasure_map.lib.facts import page_list  # here: facts imports this package
 
@@ -1498,13 +1523,16 @@ def _provenance_origins(
 
 
 def _origin_cross_references(conn: sqlite3.Connection, origins: list[dict[str, Any]]) -> None:
-    """Annotate origins whose name also appears in the web-form / nvram-default inventories.
+    """Annotate origins whose name also appears in this run's web-form / nvram-default inventories.
 
-    ★ The field names state a MEMBERSHIP FACT — "this name appears in that table" — and nothing
-    more. They are deliberately not called `web_settable` or `controllable`: the proven
+    ★ The field names state a MEMBERSHIP FACT — "this run's copy of that table has this name" —
+    and nothing more. They are deliberately not called `web_settable` or `controllable`: the proven
     front-to-back cross is a separate judgement that the controllability layer already makes on its
     own terms, and a name collision is exactly the kind of thing that looks like proof and is not.
-    An origin annotated here is a thread worth pulling, not a settled question."""
+    An origin annotated here is a thread worth pulling, not a settled question.
+
+    The run is the one ``run_scope`` names; outside any scope the whole atlas is read. Another
+    firmware's table never marks this run's name."""
     names = {o.get("key") for o in origins if o.get("axis") == "nvram" and o.get("key")}
     names |= {
         o.get("endpoint") for o in origins if o.get("axis") == "dispatch" and o.get("endpoint")
@@ -1515,14 +1543,16 @@ def _origin_cross_references(conn: sqlite3.Connection, origins: list[dict[str, A
     in_web: set[str] = set()
     placeholders = ",".join("?" for _ in names)
     ordered = sorted(str(n) for n in names)
+    scope_sql, scope_args = _scoped(_RUN_SCOPE.get())
     for table, column, sink in (
         ("nvram_defaults", "key", in_defaults),
         ("web_form_fields", "field_keyword", in_web),
     ):
         try:
             rows = conn.execute(
-                f"SELECT DISTINCT {column} FROM {table} WHERE {column} IN ({placeholders})",  # noqa: S608 -- identifiers are literals
-                ordered,
+                f"SELECT DISTINCT {column} FROM {table} "  # noqa: S608 -- identifiers are literals
+                f"WHERE {column} IN ({placeholders}){scope_sql}",
+                (*ordered, *scope_args),
             ).fetchall()
         except sqlite3.OperationalError:
             continue  # an older atlas without the table: no annotation, never a claim either way
@@ -1885,11 +1915,12 @@ def _controllability_reading(
       1. controllable/proven — provenance shows a proven WEB-SETTABLE key (SaTC front x back cross)
          reaching the sink argument. The strongest controllability the map asserts.
       2. controllable/likely — a key READ from nvram (getter or analyzer thin wrapper) that reaches
-         the sink is a router_defaults member but NOT a proven cross. Gated to a genuine nvram read
-         and dominance-scoped (via _likely_settable_keys_reaching_sink); ranked below
-         proven-controllable and above the optimistic 'free'. Placed before the constant steps: a
-         dynamic nvram key reaching the arg cannot co-occur with a proven-constant reading — and if
-         the data ever conflicts, promoting is the safe direction.
+         the sink is a router_defaults member but NOT a proven cross. Gated to a genuine nvram
+         read, over the same sources as step 1 (_judged_sources: dominating writers, and only the
+         varargs their format consumes); ranked below proven-controllable and above the
+         optimistic 'free'. Placed before the constant steps: a dynamic nvram key reaching the arg
+         cannot co-occur with a proven-constant reading — and if the data ever conflicts,
+         promoting is the safe direction.
       3. constant     — a provably-constant marker, OR every source in the provenance is a proven
          constant. Checked BEFORE the source_kind fallback so a provenance-DEEP all-const candidate
          (e.g. an ipsec strcpy of a literal) reads constant, not free. ★ BOTH of these exits are
@@ -3738,7 +3769,8 @@ def explain_candidate(
         )
     row = rows[0]
 
-    with run_scope(row["source_run_id"]):  # the summary reads web_settable too
+    # the summary reads web_settable too, and source_origin marks names by this run's tables
+    with run_scope(row["source_run_id"]):
         return _explain_in_run(conn, evidence_ref, row, read_facts=read_facts)
 
 

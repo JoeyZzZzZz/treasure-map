@@ -510,6 +510,84 @@ def test_surfaced_by_both_consumers(tmp_path: Path) -> None:
     assert {o["axis"] for o in ex.source_origin["origins"]} == {"dispatch", "nvram"}
 
 
+def test_name_marks_are_this_runs_own_on_every_surface(tmp_path: Path) -> None:
+    """The same candidate in two runs; only run_b's tables hold its names (the key in both tables,
+    the dispatch endpoint among the form fields). run_b's candidate carries every mark on all three
+    surfaces — explain, get_sink_provenance, and get_sink_provenance for one ``sink_idx`` — and
+    run_a's carries none on any: another firmware's table says nothing about this one.
+
+    MUTATIONS (verified RED, ``1 failed`` each): drop the run condition from the lookup; keep it
+    for web_form_fields alone; keep it for nvram_defaults alone; call ``source_origin`` outside
+    ``run_scope`` in get_sink_provenance; the same in explain_candidate."""
+    from treasure_map.lib.query import explain_candidate, get_sink_provenance
+
+    marks = ("name_in_nvram_defaults", "name_in_web_form_fields")
+    evidence = {
+        "source_kind": "unknown",
+        "reachability_leads": [_LEAD],
+        "sink_arg_provenance": [
+            {"sink": "system", "sink_idx": 0, "provenance": _nvram_source("nvram_get", "wan_proto")}
+        ],
+    }
+    got: dict[str, list[set[tuple[str, str]]]] = {}
+    conn = _atlas(tmp_path)
+    try:
+        add_nvram_default_rows(conn, [NvramDefaultRow("run_b", "wan_proto")])
+        add_web_form_field_rows(
+            conn,
+            [
+                WebFormFieldRow("run_b", "wan_proto", "Advanced.asp", "input"),
+                WebFormFieldRow("run_b", "relay", "Advanced.asp", "input"),
+            ],
+        )
+        pid = upsert_pattern(
+            conn,
+            source_class="unknown",
+            sink_class="cmd",
+            call_sequence_shape="s->cmd",
+            structural_fingerprint="fp_origin_run",
+            fingerprint_algo_version="callseq-v1",
+        )
+        for run in ("run_a", "run_b"):
+            ref = f"{run}#fn@cmd"
+            add_instance(
+                conn,
+                InstanceRow(
+                    pattern_id=pid,
+                    pseudocode_hash="h1",
+                    source_anchor="fn",
+                    sink_anchor="system",
+                    source_run_id=run,
+                    reachability_status="unknown",
+                    blocking_mechanism=None,
+                    provenance_level="L0",
+                    evidence_ref=ref,
+                    scope_origin="intra",
+                    origin="unknown",
+                    flow_evidence=json.dumps(evidence),
+                ),
+            )
+            ex = explain_candidate(conn, ref)
+            assert ex is not None
+            surfaces = (
+                ex.source_origin,
+                get_sink_provenance(conn, ref)["source_origin"],
+                get_sink_provenance(conn, ref, sink_idx=0)["source_origin"],
+            )
+            got[run] = [
+                {(o["axis"], m) for o in (s or {})["origins"] for m in marks if m in o}
+                for s in surfaces
+            ]
+    finally:
+        conn.close()
+    every_mark = {
+        ("nvram", "name_in_nvram_defaults"),
+        ("nvram", "name_in_web_form_fields"),
+        ("dispatch", "name_in_web_form_fields"),
+    }
+    assert got == {"run_a": [set()] * 3, "run_b": [every_mark] * 3}
+
+
 # ── both the origin list and the nvram key scope to the candidate's own callsite ─────────────
 
 
