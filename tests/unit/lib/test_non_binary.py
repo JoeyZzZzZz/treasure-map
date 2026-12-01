@@ -6,6 +6,8 @@ ConfigFile ingester (Round D), Credential ingester (Round E), and WebAsset inges
 
 from __future__ import annotations
 
+import hashlib
+import lzma
 from pathlib import Path
 
 import pytest
@@ -1108,9 +1110,10 @@ def test_orchestrator_isolates_ingester_exceptions(
 
 
 # ── editable web form field extraction (SaTC front-end surface) ───────────────
-# The critical filter: a <input type=hidden> populated from nvram_get is a read-only round-trip
-# DISPLAY (e.g. a firmware-version echo) and must NOT be collected as editable — else it would
-# cross to web_settable=yes and wrongly promote. A typical page carries fwrev exactly this way.
+# The critical filter: a <input type=hidden> populated from nvram_get, with no recognised script
+# fill, is a read-only round-trip DISPLAY (e.g. a firmware-version echo) and must NOT be collected
+# as editable — else it would cross to web_settable=yes and wrongly promote. A typical page carries
+# fwrev exactly this way.
 _FIXTURE_FORM_FIELDS = """\
 <form action="/apply.cgi" method="post">
   <input type="hidden" name="fwrev" value="<% nvram_get("fwrev"); %>">
@@ -1125,7 +1128,8 @@ _FIXTURE_FORM_FIELDS = """\
 
 
 def test_extract_form_fields_excludes_hidden_input() -> None:
-    """A hidden input (fwrev, read-only nvram_get round-trip) is NEVER collected as editable."""
+    """A hidden input no recognised script fills (fwrev, a read-only nvram_get round-trip) is not
+    collected as editable."""
     fields = dict(_extract_form_fields(_FIXTURE_FORM_FIELDS))
     assert "fwrev" not in fields  # the fwrev filter — the whole point
     assert "wl_ssid_prev" not in fields  # also hidden
@@ -1231,3 +1235,237 @@ def test_an_action_input_names_no_entered_value() -> None:
     """
     names = {name for name, _rule in _extract_form_fields(page)}
     assert names == {"save_settings", "map_click", "lan_ip"}
+
+
+# ── a packed web asset: pages inside one .lzma / .xz stream ──────────────────
+
+_PACK_FORMATS = [("pages.lzma", lzma.FORMAT_ALONE), ("pages.xz", lzma.FORMAT_XZ)]
+# At least 1 KB that does not compress away, the markup at the start: half of the stream is then
+# enough to unpack the markup (what the truncated case needs).
+_PACK_PAGE = (
+    '<html><form action="/goform/set_wan" method="post"><input name="wan_mode"></form>\n'
+    + "\n".join(f"line {i} {i * 7919 % 1009:04d}" for i in range(200))
+).encode()
+
+
+def _make_packed(tmp_path: Path, name: str, raw: bytes) -> NonBinaryFile:
+    """A file as the walk records a compressed one: its bytes on disk, no text."""
+    path = tmp_path / name
+    path.write_bytes(raw)
+    return NonBinaryFile(
+        path=path,
+        rel_path=f"web/{name}",
+        name=name,
+        sha256=hashlib.sha256(raw).hexdigest(),
+        size_bytes=len(raw),
+        head=raw[:512],
+        text=None,
+    )
+
+
+@pytest.mark.parametrize(("name", "fmt"), _PACK_FORMATS)
+def test_a_compressed_page_is_a_packed_web_asset(tmp_path: Path, name: str, fmt: int) -> None:
+    """A whole .lzma / .xz stream that unpacks to web markup is claimed as "packed", whatever the
+    case of the markup or of the extension, and bytes that are not UTF8 around it do not matter.
+    Trailing bytes, a damaged stream, no markup, another extension, an unreadable file and an ELF
+    inside are each left unclaimed.
+
+    MUTATION (verified RED): drop the packed branch; drop the ELF check; drop the trailing-bytes
+    check; drop the markup check; take any extension; match the markup case-sensitively; decode
+    strictly."""
+    raw = lzma.compress(_PACK_PAGE, format=fmt)
+    stem, ext = name.rsplit(".", 1)
+    assert _detect_web_asset(_make_packed(tmp_path, name, raw)) == "packed"
+    assert _detect_web_asset(_make_packed(tmp_path, f"up.{ext.upper()}", raw)) == "packed"
+    mixed = lzma.compress(b"\x00\xff\xfe<FORM name=x></FORM>", format=fmt)
+    assert _detect_web_asset(_make_packed(tmp_path, f"mixed.{ext}", mixed)) == "packed"
+
+    damaged = bytearray(raw)
+    damaged[len(raw) // 2] ^= 0xFF
+    refused = {
+        "trailing bytes": (f"tail.{ext}", raw + b"\x00"),
+        "damaged": (f"bad.{ext}", bytes(damaged)),
+        "no markup": (f"plain.{ext}", lzma.compress(b"no markup here\n" * 100, format=fmt)),
+        "other extension": (f"{stem}.bin", raw),
+        "elf inside": (f"elf.{ext}", lzma.compress(b"\x7fELF" + _PACK_PAGE, format=fmt)),
+    }
+    got = {
+        why: _detect_web_asset(_make_packed(tmp_path, fname, data))
+        for why, (fname, data) in refused.items()
+    }
+    assert got == dict.fromkeys(refused)
+
+    gone = _make_packed(tmp_path, f"gone.{ext}", raw)
+    gone.path.unlink()
+    assert _detect_web_asset(gone) is None
+
+
+@pytest.mark.parametrize(("name", "fmt"), _PACK_FORMATS)
+def test_a_truncated_pack_is_not_claimed(tmp_path: Path, name: str, fmt: int) -> None:
+    """Half a stream already unpacks to the page's markup without reaching its end, so only the
+    end-of-stream check can refuse it.
+
+    MUTATION (verified RED): drop the ``eof`` check."""
+    raw = lzma.compress(_PACK_PAGE, format=fmt)
+    half = raw[: len(raw) // 2]
+    probe = lzma.LZMADecompressor(format=lzma.FORMAT_AUTO)
+    assert b"<form" in probe.decompress(half)
+    assert probe.eof is False
+    assert _detect_web_asset(_make_packed(tmp_path, name, half)) is None
+
+
+@pytest.mark.parametrize(("name", "fmt"), _PACK_FORMATS)
+def test_a_pack_over_the_unpack_limit_is_not_claimed(tmp_path: Path, name: str, fmt: int) -> None:
+    """A complete, valid stream with the markup at its start that unpacks to more than 32 MiB is
+    refused: the limit is what bounds the memory a small file can unpack into.
+
+    MUTATION (verified RED): lift ``max_length`` and drop the length check."""
+    limit = 32 * 1024 * 1024
+    raw = lzma.compress(b"<form>" + bytes(limit), format=fmt, preset=0)
+    assert len(raw) < 1024 * 1024
+    assert _detect_web_asset(_make_packed(tmp_path, name, raw)) is None
+
+
+def test_a_pack_is_ingested_as_one_asset(tmp_path: Path) -> None:
+    """The endpoints and fields of the pages inside land on the pack's own ``file_id``, the
+    endpoints with ``asset_type`` "packed".
+
+    MUTATION (verified RED): drop the packed branch."""
+    conn = open_db(tmp_path / "analysis.db")
+    f = _make_packed(tmp_path, "pages.lzma", lzma.compress(_PACK_PAGE, format=lzma.FORMAT_ALONE))
+    file_id = _insert_nbf(conn, "web_asset", "packed", f)
+    assert _ingest_web_asset(conn, file_id, f) == 1
+    endpoints = conn.execute(
+        "SELECT file_id, asset_type, method, path, source FROM web_endpoints"
+    ).fetchall()
+    fields = conn.execute(
+        "SELECT file_id, field_keyword, source_rule FROM web_form_fields"
+    ).fetchall()
+    conn.close()
+    assert [tuple(r) for r in endpoints] == [(file_id, "packed", "POST", "/goform/set_wan", "form")]
+    assert [tuple(r) for r in fields] == [(file_id, "wan_mode", "input")]
+
+
+# ── the script rules for form fields ─────────────────────────────────────────
+
+
+def test_a_write_through_the_forms_collection_is_a_js_assign() -> None:
+    """``document.forms[<anything>].<name>.value`` assigned with = or += is a js_assign; a
+    comparison is not a write.
+
+    MUTATION (verified RED): drop the pattern; drop its ``(?!=)``; drop its ``+?``."""
+    page = """
+    document.forms[0].a.value = 1;
+    document.forms[i].b.value += x;
+    if (document.forms[0].c.value == 1) {}
+    if (document.forms[0].d.value === 1) {}
+    """
+    assert _extract_form_fields(page) == [("a", "js_assign"), ("b", "js_assign")]
+
+
+@pytest.mark.parametrize(
+    ("script", "expected"),
+    [
+        pytest.param("frm.t.value = x;", [("t", "js_hidden_fill")], id="assigned"),
+        pytest.param("frm.t.value += x;", [("t", "js_hidden_fill")], id="appended"),
+        pytest.param("", [], id="no_write"),
+        pytest.param("if (frm.t.value == x) {}", [], id="equal"),
+        pytest.param("if (frm.t.value != x) {}", [], id="not_equal"),
+        pytest.param("if (frm.t.value <= x) {}", [], id="at_most"),
+        pytest.param("frm.other.value = x;", [], id="another_name"),
+        pytest.param("frm.T.value = x;", [], id="another_case"),
+        pytest.param("frm.t.Value = x;", [], id="another_case_value"),
+    ],
+)
+def test_a_hidden_input_is_collected_only_when_a_script_writes_it(
+    script: str, expected: list[tuple[str, str]]
+) -> None:
+    """A hidden input counts once the same asset writes ``.<name>.value`` (= or +=) through any
+    object. A comparison is no write, and a write to a name with no hidden input is no field.
+
+    MUTATION (verified RED): drop the rule -> assigned and appended; emit every written name ->
+    another_name and another_case; emit every hidden name -> all the empty cases; drop ``(?!=)``
+    -> equal; drop ``+?`` -> appended; ignore case -> another_case_value."""
+    assert _extract_form_fields(f'<input type="hidden" name="t">\n{script}') == expected
+
+
+def test_a_write_to_a_visible_input_adds_no_hidden_fill() -> None:
+    """Only a hidden input can be a js_hidden_fill: a written button or text input is not one.
+
+    MUTATION (verified RED): take every named input as hidden."""
+    page = '<input type="button" name="b"><input name="v"> frm.b.value = 1; frm.v.value = 1;'
+    assert _extract_form_fields(page) == [("v", "input")]
+
+
+@pytest.mark.parametrize(
+    ("literal", "names"),
+    [
+        pytest.param("{name:'a', value:x}", ["a"], id="bare_keys"),
+        pytest.param("{'name':'b','value':1}", ["b"], id="single_quoted_keys"),
+        pytest.param('{"name" : "c" , "value": y}', ["c"], id="double_quoted_keys"),
+        pytest.param("{name:'ip_' + (i+1), value:x}", [], id="concatenated_name"),
+        pytest.param("{name:'a'}", [], id="no_value"),
+        pytest.param("{name:'a', url:'b.htm'}", [], id="another_member"),
+        pytest.param("{value:x, name:'a'}", [], id="value_first"),
+        pytest.param("{id:1, name:'a', value:x}", [], id="name_not_first"),
+        pytest.param("{'name\":'a', value:x}", [], id="key_quotes_differ"),
+        pytest.param("{name:'a\", value:x}", [], id="name_quotes_differ"),
+        pytest.param("{name:'a', 'value\":x}", [], id="value_quotes_differ"),
+        pytest.param("{Name:'a', value:x}", [], id="name_in_capitals"),
+        pytest.param("{name:'a', Value:x}", [], id="value_in_capitals"),
+    ],
+)
+def test_a_name_value_literal_is_a_field_only_in_its_exact_shape(
+    literal: str, names: list[str]
+) -> None:
+    """``{name:'x', value:...}``: name first, a constant string, value next, quotes that match,
+    lower case. A {name:...} with no value is often a menu item or a label, not a field.
+
+    MUTATION (verified RED): drop the rule; drop the value member; drop the opening brace; let the
+    quotes differ; ignore case."""
+    assert _extract_form_fields(literal) == [(n, "js_name_value") for n in names]
+
+
+@pytest.mark.parametrize(
+    ("page", "expected"),
+    [
+        pytest.param(
+            '<input name="a"> document.forms[0].a.value = 1',
+            [("a", "input")],
+            id="existing_and_forms",
+        ),
+        pytest.param(
+            '<input type="hidden" name="t"> document.form.t.value = x',
+            [("t", "js_assign")],
+            id="existing_and_hidden_fill",
+        ),
+        pytest.param(
+            "<input name=\"a\"> {name:'a', value:1}",
+            [("a", "input")],
+            id="existing_and_name_value",
+        ),
+        pytest.param(
+            '<input type="hidden" name="t"> document.forms[0].t.value = x',
+            [("t", "js_assign")],
+            id="forms_and_hidden_fill",
+        ),
+        pytest.param(
+            "document.forms[0].n.value = x; {name:'n', value:1}",
+            [("n", "js_assign")],
+            id="forms_and_name_value",
+        ),
+        pytest.param(
+            '<input type="hidden" name="n"> frm.n.value = x; {name:\'n\', value:1}',
+            [("n", "js_hidden_fill")],
+            id="hidden_fill_and_name_value",
+        ),
+    ],
+)
+def test_a_later_rule_adds_only_names_no_earlier_rule_collected(
+    page: str, expected: list[tuple[str, str]]
+) -> None:
+    """Each pair of rules that can read the same name gives ONE row, from the earlier rule: a file
+    comparison counts rows per name, so a second row would count the field twice.
+
+    MUTATION (verified RED, one pair each): let a rule ignore the names one earlier rule took."""
+    assert _extract_form_fields(page) == expected

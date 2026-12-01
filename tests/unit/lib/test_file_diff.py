@@ -13,6 +13,7 @@ import asyncio
 import difflib
 import hashlib
 import json
+import lzma
 import os
 import sqlite3
 from pathlib import Path
@@ -24,7 +25,10 @@ from tests.unit.lib.test_patch_view import DIFF, _listed, _pages, _summary_world
 from tests.unit.lib.test_patch_view import current as current  # the fixture, shared
 from treasure_map import mcp_app
 from treasure_map.lib import overlay
+from treasure_map.lib.analyze.elf_inventory import scan_filesystem
+from treasure_map.lib.analyze.file_inventory import build_file_inventory
 from treasure_map.lib.analyze.ghidra_runner import current_pass_version
+from treasure_map.lib.analyze.non_binary import run_all_ingesters
 from treasure_map.lib.atlas.connection import open_atlas
 from treasure_map.lib.atlas.writer import begin_run, finish_run
 from treasure_map.lib.query import diff_review as dr
@@ -510,6 +514,30 @@ def test_web_endpoints_and_form_fields_as_multisets(fw: FW) -> None:
 
 
 # ── the text difference ────────────────────────────────────────────────────────────────────
+
+
+def test_a_changed_pack_gives_its_field_difference(fw: FW) -> None:
+    """Two roots hold the same pack path with different pages inside: scanned for real, the pack is
+    inventoried as a web asset on both sides and the comparison names the field only one side has.
+
+    MUTATION (verified RED): drop the packed branch of the web-asset ingester."""
+    path = "web/pages.lzma"
+    for side in ("a", "b"):
+        conn, root = fw.db[side], fw.root[side]
+        page = f'<form action="/set"><input name="common"><input name="only_{side}"></form>'
+        (root / path).parent.mkdir(parents=True)
+        (root / path).write_bytes(lzma.compress(page.encode(), format=lzma.FORMAT_ALONE))
+        stats = run_all_ingesters(conn, root)
+        build_file_inventory(conn, root, scan_filesystem(root), ingest_failed=stats.ingest_failed)
+        conn.commit()
+        ledger = conn.execute(
+            "SELECT path, inventoried_as, not_inventoried_reason FROM file_inventory"
+        ).fetchall()
+        assert [tuple(r) for r in ledger] == [(path, "non_binary:web_asset", None)]
+    entry = fd.file_entry(fw._pf(), path)
+    assert entry["change"] == "content_differs"
+    assert entry["structured"]["form_fields_a_only"] == [{"field_keyword": "only_a", "count": 1}]
+    assert entry["structured"]["form_fields_b_only"] == [{"field_keyword": "only_b", "count": 1}]
 
 
 def test_the_hunk_is_difflib_and_a_list_page_gives_only_its_stats(fw: FW) -> None:

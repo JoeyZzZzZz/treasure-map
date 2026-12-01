@@ -245,7 +245,8 @@ CREATE TABLE IF NOT EXISTS web_form_fields (
     source_run_id TEXT,
     field_keyword TEXT,   -- editable web form field name (front-end attack surface)
     source_asset  TEXT,   -- the web asset the field was seen in
-    source_rule   TEXT,   -- input / textarea / select / js_assign / nvram_ascii
+    -- input / textarea / select / js_assign / nvram_ascii / js_hidden_fill / js_name_value
+    source_rule   TEXT,
     created_at    DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
