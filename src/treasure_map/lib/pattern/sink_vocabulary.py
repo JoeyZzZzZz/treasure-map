@@ -225,26 +225,8 @@ CMD: frozenset[str] = frozenset(REGISTRY.sink_cmd)
 # Every copy here is also a buffer writer in the extractor registry (extractor_names.tsv), so the
 # dominating-writer provenance that judges a stack buffer's fill knows the same copies; the _chk
 # forms are the fortified entry points, with the length (where there is one) in the same position.
-COPY: frozenset[str] = frozenset(
-    {
-        "strcpy",
-        "strncpy",
-        "wcscpy",
-        "memcpy",
-        "memmove",
-        "mempcpy",
-        "wmemcpy",
-        "stpcpy",
-        "stpncpy",
-        "__memcpy_chk",
-        "__memmove_chk",
-        "__mempcpy_chk",
-        "__strcpy_chk",
-        "__strncpy_chk",
-        "__stpcpy_chk",
-        "__stpncpy_chk",
-    }
-)
+# The names are the registry's sink_copy rows: the copies the extractor records a source fact for.
+COPY: frozenset[str] = frozenset(REGISTRY.sink_copy)
 
 # Format-string-injection sinks: pass a format string to a logger / printf-family interpreter.
 # The danger axis is the FORMAT-STRING argument position (NOT the destination/stream/level):
@@ -273,66 +255,25 @@ FORMAT_ARG: dict[str, int] = dict(REGISTRY.writer_fmt)
 # Path / file sinks: a controllable PATH argument enables directory traversal / arbitrary file
 # read / write / delete. Mechanism-only, generic libc/POSIX names (no vendor symbol). The danger
 # axis is the PATH argument, whose position is per-sink (see PATH_SINK_ARG) — NOT always arg0.
-PATH_SINK: frozenset[str] = frozenset(
-    {
-        # open for read/write (a controllable path -> traversal / arbitrary read-write). The *64
-        # names are the large-file (_FILE_OFFSET_BITS=64) variants with the same signatures.
-        "fopen",
-        "fopen64",
-        "freopen",
-        "freopen64",
-        "open",
-        "open64",
-        "openat",
-        "openat64",
-        # create for writing (a controllable path -> arbitrary file creation)
-        "creat",
-        # delete
-        "unlink",
-        "unlinkat",
-        "remove",
-        # move / rename
-        "rename",
-        "renameat",
-        # directory create / remove / open
-        "mkdir",
-        "rmdir",
-        "opendir",
-        # truncate (a controllable path -> arbitrary file truncation)
-        "truncate64",
-    }
-)
+# Derived from the extractor registry (role sink_path): fopen / open (and their *64 large-file
+# variants), freopen, openat, creat, unlink / unlinkat / remove, rename / renameat, mkdir / rmdir /
+# opendir, truncate64 — the same list the extractor records a path-argument source fact for.
+PATH_SINK: frozenset[str] = frozenset(REGISTRY.sink_path)
 
 # The PATH argument index for each path/file sink (0-based). MUST be per-sink: fopen's path is
 # arg0, but openat/openat64/unlinkat take a dirfd first so their path is arg1, and renameat's
 # source path is arg1 (arg0 is olddirfd). Reading arg0 blindly would judge the dirfd, not the path
 # — missing the real sink and mis-classifying a constant one. This is the FIRST path argument;
-# a sink with more than one carries the rest in PATH_SINK_EXTRA_ARGS.
-PATH_SINK_ARG: dict[str, int] = {
-    "fopen": 0,
-    "fopen64": 0,
-    "freopen": 0,
-    "freopen64": 0,
-    "open": 0,
-    "open64": 0,
-    "openat": 1,
-    "openat64": 1,
-    "creat": 0,
-    "unlink": 0,
-    "unlinkat": 1,
-    "remove": 0,
-    "rename": 0,
-    "renameat": 1,
-    "mkdir": 0,
-    "rmdir": 0,
-    "opendir": 0,
-    "truncate64": 0,
-}
+# a sink with more than one carries the rest in PATH_SINK_EXTRA_ARGS. Both come from the registry's
+# sink_path rows (key_idx, then name_idx), the positions the extractor records source facts at.
+PATH_SINK_ARG: dict[str, int] = {name: pos[0] for name, pos in REGISTRY.sink_path.items()}
 
 # Further path arguments, each as dangerous as the first: rename's destination (arg1) and
 # renameat's (arg3, after newdirfd). A call is a constant path only when EVERY one of its path
 # arguments is a literal — rename("/tmp/x", param_1) moves a fixed file to wherever the caller says.
-PATH_SINK_EXTRA_ARGS: dict[str, tuple[int, ...]] = {"rename": (1,), "renameat": (3,)}
+PATH_SINK_EXTRA_ARGS: dict[str, tuple[int, ...]] = {
+    name: pos[1:] for name, pos in REGISTRY.sink_path.items() if len(pos) > 1
+}
 
 # A whole argument that is a plain string literal (optionally an L"..." wide literal). A format
 # argument matching this is a fixed format string — the overwhelmingly common, safe shape.

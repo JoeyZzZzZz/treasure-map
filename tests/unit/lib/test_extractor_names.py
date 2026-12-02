@@ -205,6 +205,8 @@ _MIN_ROWS = [
     "strtok\ttokenizer",
     "system\tforward_cmd",
     "nvram_get\tnvram\tread\t0\t-1\t-1\t\ttrue",
+    "strcpy\tsink_copy\t\t1",
+    "rename\tsink_path\t\t0\t1",
 ]
 
 
@@ -218,6 +220,8 @@ def test_a_minimal_file_parses_with_trailing_empty_cells_omitted() -> None:
     assert dict(r.writer_fmt) == {"sprintf": 1}
     assert r.writers == {"strcpy", "sprintf"}
     assert r.nvram_value_getters == {"nvram_get"}
+    assert dict(r.sink_copy) == {"strcpy": 1}
+    assert dict(r.sink_path) == {"rename": (0, 1)}
 
 
 @pytest.mark.parametrize(
@@ -230,6 +234,9 @@ def test_a_minimal_file_parses_with_trailing_empty_cells_omitted() -> None:
         ([*_MIN_ROWS, "strcpy\twriter"], _HDR, "duplicate"),
         ([*_MIN_ROWS, "x\tsink_cmd"], _HDR, "needs key_idx"),
         ([*_MIN_ROWS, "x\twriter_fmt"], _HDR, "needs fmt_idx"),
+        ([*_MIN_ROWS, "x\tsink_copy"], _HDR, "needs key_idx"),
+        ([*_MIN_ROWS, "x\tsink_path"], _HDR, "needs key_idx"),
+        ([*_MIN_ROWS, "x\tsink_copy\t\t1\t2"], _HDR, "sink_path rows only"),
         ([*_MIN_ROWS, "x\tnvram\tfetch\t0"], _HDR, "op"),
         ([*_MIN_ROWS, "x\tnvram\tread\t0"], _HDR, "returns_value"),
         ([*_MIN_ROWS, "x\tnvram\twrite\t0\t-1\t1\t\ttrue"], _HDR, "reads only"),
@@ -376,3 +383,19 @@ def test_the_size_tables_cover_every_copy_and_fortified_writer() -> None:
     assert set(copy_size._CAP_ARG) | set(copy_size._APPEND_ARG) <= sink_vocabulary.FORMAT
     fortified = {n for n in sink_vocabulary.COPY | sink_vocabulary.FORMAT if n.endswith("_chk")}
     assert set(copy_size._OBJSIZE_ARG) == fortified
+
+
+def test_both_parsers_register_the_copy_and_path_source_roles() -> None:
+    """sink_copy / sink_path are roles of BOTH parsers. Python reads them into ``sink_copy`` (every
+    copy, source at arg1) and ``sink_path``; the Java pass has an explicit case for each — a role
+    missing there falls into the nvram default and fails every binary at load (``bad nvram op``).
+
+    MUTATION (verified RED): drop the Java ``case "sink_copy":`` label; drop "sink_path" from the
+    Python ROLES (the shipped file is then refused at import)."""
+    assert {"sink_copy", "sink_path"} <= ROLES
+    assert dict(REGISTRY.sink_copy) == dict.fromkeys(sink_vocabulary.COPY, 1)
+    assert set(REGISTRY.sink_path) == sink_vocabulary.PATH_SINK
+    src = _java()
+    switch = src[src.index("switch (role) {") : src.index("default:   // nvram")]
+    assert 'case "sink_copy":' in switch
+    assert 'case "sink_path":' in switch

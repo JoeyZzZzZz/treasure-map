@@ -603,10 +603,116 @@ def _keyed_lookup_slots(
     return frozenset(slots)
 
 
-def helper_keys_called(pseudocode: str, helpers: SourceHelpers) -> tuple[dict[str, Any], ...]:
-    """The keys THIS function passes to its binary's value-getter helpers, as evidence rows for a
-    reader: ``{"key", "key_origin", "accessor", "hops", "position"}``, ordered by accessor, origin,
-    key then position.
+# Library value getters whose KEY argument is known: name -> (the argument count of its one real
+# call shape, the key position(s)). Read ONLY to name the key a caller asked for (source_keys
+# evidence); never part of SourceHelpers, which also seeds taint and feeds the constant-argument
+# markers. Kept here, on the hunt side, rather than in the extractor registry: only this module
+# reads it, and the positions are tuned by measurement, which then costs a re-hunt instead of a
+# full re-extraction. nvram_get / nvram_bufget must agree with the registry's nvram rows (a unit
+# test holds them together).
+#   * A call with any other argument count gives no key: a missed key is the allowed failure, a
+#     wrong one is not. nvram_get calls with three or four arguments are a decompiler artefact (the
+#     key built in a stack buffer by an inlined copy just before, register leftovers after it),
+#     where arg2 is a log format string, not a key.
+#   * websGetVar(wp, key, default): arg2 is the default value, not a key.
+#   * tcapi_get(node, attribute, buf): the key is node + attribute, joined as the nvram pf
+#     family's prefix + name key is.
+#   * uci_get_option(package, section, option, ...): arg2, the option, is the key.
+# Not read: json_object_get_string (its key is almost never a literal) and apmib_get (a numeric id).
+LIBRARY_GETTER_KEYS: dict[str, tuple[int, tuple[int, ...]]] = {
+    "getenv": (1, (0,)),
+    "nvram_get": (1, (0,)),
+    "config_get": (1, (0,)),
+    "nvram_bufget": (2, (1,)),
+    "websGetVar": (3, (1,)),
+    "tcapi_get": (3, (0, 1)),
+    "uci_get_option": (5, (2,)),
+}
+
+# One key argument: a string literal or a &DAT_ pointer, optionally behind a cast.
+_CAST_PREFIX_RE = re.compile(r"^(?:\(\s*[A-Za-z_][\w\s]*\**\s*\)\s*)*")
+
+
+def _key_argument(arg: str) -> tuple[str, str] | None:
+    """``("literal", text)`` or ``("data_ref", addr)`` when the whole argument is one key (behind
+    any casts), else None."""
+    body = _CAST_PREFIX_RE.sub("", arg.strip(), count=1)
+    if _STRING_LIT_RE.fullmatch(body):
+        return ("literal", body[1:-1])
+    m = _DAT_REF_RE.fullmatch(body)
+    if m:
+        return ("data_ref", m.group(1))
+    return None
+
+
+def _library_getter_rows(
+    pseudocode: str, stub_names: Mapping[int, str] | None
+) -> dict[tuple[str, str, str | None, int], dict[str, Any]]:
+    """The keys this function passes to the library getters of ``LIBRARY_GETTER_KEYS``, in the row
+    shape of ``helper_keys_called``. A call whose argument count is not the getter's one shape, or
+    whose key argument is not a single literal / ``&DAT_`` pointer, gives no row. A two-part key
+    (tcapi_get) gives a row only when both parts are literals: its ``key`` is the two joined, with
+    ``prefix`` / ``name`` and both positions beside it."""
+    rows: dict[tuple[str, str, str | None, int], dict[str, Any]] = {}
+    stubbed = set(stub_names.values()) if stub_names else set()
+    for name in sorted(LIBRARY_GETTER_KEYS):
+        if name not in pseudocode and name not in stubbed:
+            continue
+        arity, positions = LIBRARY_GETTER_KEYS[name]
+        for off in call_offsets(pseudocode, name, stub_names):
+            args = call_args_at(pseudocode, off)
+            if args is None or len(args) != arity:
+                continue
+            parts = [_key_argument(args[pos]) for pos in positions]
+            if len(positions) == 1:
+                part = parts[0]
+                if part is None:
+                    continue
+                origin, value = part
+                pos = positions[0]
+                if origin == "literal":
+                    rows[(name, "literal", value, pos)] = {
+                        "key": value,
+                        "key_origin": "literal",
+                        "accessor": name,
+                        "hops": 1,
+                        "position": pos,
+                    }
+                else:
+                    rows[(name, "data_ref", value, pos)] = {
+                        "key": None,
+                        "key_origin": "data_ref",
+                        "address": value,
+                        "accessor": name,
+                        "hops": 1,
+                        "position": pos,
+                    }
+                continue
+            literals = [p[1] for p in parts if p is not None and p[0] == "literal"]
+            if len(literals) != 2:
+                continue
+            prefix, rest = literals
+            rows[(name, "literal", prefix + rest, positions[0])] = {
+                "key": prefix + rest,
+                "key_origin": "literal",
+                "accessor": name,
+                "hops": 1,
+                "position": positions[0],
+                "prefix": prefix,
+                "name": rest,
+                "name_position": positions[1],
+            }
+    return rows
+
+
+def helper_keys_called(
+    pseudocode: str, helpers: SourceHelpers, stub_names: Mapping[int, str] | None = None
+) -> tuple[dict[str, Any], ...]:
+    """The keys THIS function passes to its binary's value-getter helpers and to the library
+    getters of ``LIBRARY_GETTER_KEYS``, as evidence rows for a reader: ``{"key", "key_origin",
+    "accessor", "hops", "position"}``, ordered by accessor, origin, key then position.
+    ``stub_names`` lets a library getter called through a lazy-binding stub count (see
+    ``call_offsets``).
 
     A key is read ONLY from the helper's KEY argument position (``helpers.key_positions_of``): the
     position its body compares/searches the parameter at. A getter's other arguments — the
@@ -622,7 +728,7 @@ def helper_keys_called(pseudocode: str, helpers: SourceHelpers) -> tuple[dict[st
 
     It names ARGUMENTS, not flows: a key here is what the caller asked the getter for, not proof
     that the value came back, reached the sink, or is controlled by anyone."""
-    rows: dict[tuple[str, str, str | None, int], dict[str, Any]] = {}
+    rows = _library_getter_rows(pseudocode, stub_names)
     for name in sorted(helpers.names):
         if name not in pseudocode:  # the cheap gate first: a binary can hold many helpers
             continue

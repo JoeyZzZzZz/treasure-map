@@ -807,6 +807,10 @@ def _ingest_one_binary(
                 # function's command/format sinks, carried verbatim to be merged into the atlas
                 # instance's flow_evidence at hunt time. Missing/old exports -> '[]' (never null).
                 json.dumps(func.get("sink_provenance", []), ensure_ascii=False),
+                # copy_path_arg_provenance transport: the same def-use fact for each copy call's
+                # source and each path call's path argument(s), in its own list. Old exports ->
+                # '[]'.
+                json.dumps(func.get("copy_path_provenance", []), ensure_ascii=False),
                 # nvram_ops transport: per-function nvram read/write ops (key + written
                 # value source), carried verbatim for the phase-2 key graph. Old exports -> '[]'.
                 json.dumps(func.get("nvram_ops", []), ensure_ascii=False),
@@ -848,11 +852,11 @@ def _ingest_one_binary(
             """INSERT INTO functions
                (binary_id, name, address, size_bytes, pseudocode,
                 pseudocode_hash, callees, callees_truncated, is_exported,
-                sink_provenance, nvram_ops, nvram_wrapper, wrapper_call_args,
-                string_keyed_edges, address_taken, unresolved_external_calls,
-                call_tokens, body_ranges, detector_errors, decompile_status,
-                decompile_error, decompile_retried, origin)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                sink_provenance, copy_path_provenance, nvram_ops, nvram_wrapper,
+                wrapper_call_args, string_keyed_edges, address_taken,
+                unresolved_external_calls, call_tokens, body_ranges, detector_errors,
+                decompile_status, decompile_error, decompile_retried, origin)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             func_rows,
         )
         stats.functions_ingested += len(func_rows)

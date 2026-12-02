@@ -66,6 +66,7 @@ from treasure_map.lib.atlas.writer import (
     refresh_run_lineage,
     upsert_pattern,
 )
+from treasure_map.lib.callsite_ref import callsite_abs_addr
 from treasure_map.lib.hunt.bridge import callsite_addr_out_of_body, callsite_address_offset
 from treasure_map.lib.hunt.data_strings import DataStrings
 from treasure_map.lib.hunt.dispatch_tables import detect_run, elf_file_state
@@ -263,6 +264,7 @@ def _load_helper_key_strings(
     db_path: Path | str,
     funcs: Iterable[FuncRow],
     helpers_by_binary: Mapping[int, SourceHelpers],
+    stub_by_binary: Mapping[int, Mapping[int, str]] | None = None,
 ) -> dict[tuple[int, str], str]:
     """Every ``&DAT_<addr>`` key passed to a value-getter helper, resolved to its text out of the
     binary's loaded data blocks, keyed by ``(binary_id, lowercased address)``.
@@ -271,11 +273,13 @@ def _load_helper_key_strings(
     and the block bytes are megabytes. An address in no initialized block is absent here rather
     than present-and-empty (see data_strings.DataStrings)."""
     wanted: dict[int, set[str]] = defaultdict(set)
+    stubs = stub_by_binary or {}
     for f in funcs:
-        helpers = helpers_by_binary.get(f.binary_id)
-        if helpers is None or not f.pseudocode:
+        if not f.pseudocode:
             continue
-        for row in helper_keys_called(f.pseudocode, helpers):
+        # every binary: a library getter's key needs no helper table of the binary's own
+        helpers = helpers_by_binary.get(f.binary_id, NO_HELPERS)
+        for row in helper_keys_called(f.pseudocode, helpers, stubs.get(f.binary_id)):
             if row.get("key_origin") == "data_ref" and row.get("address"):
                 wanted[f.binary_id].add(str(row["address"]).lower())
     if not wanted:
@@ -764,6 +768,57 @@ def _load_sink_provenance(db_path: Path | str) -> dict[int, list[dict[str, Any]]
             continue
         if isinstance(data, list) and data:
             out[func_id] = data
+    return out
+
+
+def _load_copy_path_provenance(db_path: Path | str) -> dict[int, list[dict[str, Any]]]:
+    """Map func_id -> parsed copy_path_arg_provenance list (functions.copy_path_provenance): the
+    def-use fact for each copy call's source and each path call's path argument(s).
+
+    Transport read, as _load_sink_provenance: a missing column (an analysis.db built before it) or
+    an unparsable cell yields no entry, never a blocked candidate."""
+    uri = ro_uri(Path(db_path))
+    conn = sqlite3.connect(uri, uri=True)
+    out: dict[int, list[dict[str, Any]]] = {}
+    try:
+        rows = conn.execute("SELECT id, copy_path_provenance FROM functions").fetchall()
+    except sqlite3.OperationalError:
+        return out
+    finally:
+        conn.close()
+    for func_id, raw in rows:
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(data, list) and data:
+            out[func_id] = [r for r in data if isinstance(r, dict)]
+    return out
+
+
+def _own_copy_path_records(
+    records: list[dict[str, Any]], sink_name: str | None, callsite_addr: int | None
+) -> list[dict[str, Any]]:
+    """The copy_path_arg_provenance records of ONE call: its sink name AND its address.
+
+    Strict on purpose. A record names a key; taken from another call to the same sink in the same
+    function, it would credit this candidate with a key that reaches a different copy. So a
+    candidate without a callsite address (a function-level or degraded ref, a call through a
+    wrapper) gets none, and the read side, which scopes the same way, adds nothing for it."""
+    if sink_name is None or callsite_addr is None:
+        return []
+    out: list[dict[str, Any]] = []
+    for rec in records:
+        addr = rec.get("sink_addr")
+        if rec.get("sink") != sink_name or not isinstance(addr, str):
+            continue
+        try:
+            if int(addr, 16) == callsite_addr:
+                out.append(rec)
+        except ValueError:
+            continue
     return out
 
 
@@ -1543,15 +1598,18 @@ def run_analyzer(
     # on a known source's value, so a call to one reads as a WEAK source in that binary. Built from
     # the loaded functions once and handed to the scan and to every per-candidate reader below.
     helpers_by_binary = build_helper_tables(all_funcs)
-    # The ``&DAT_<addr>`` keys those helpers are called with, resolved to text once (see
-    # _load_helper_key_strings): a key spelled that way has no row in the extracted strings table.
-    helper_key_strings = _load_helper_key_strings(db_path, all_funcs, helpers_by_binary)
-    result = scan(db_path, helpers_by_binary=helpers_by_binary)
     # Each binary's resolved stub table (see analyze/stub_resolve), loaded once: the readers below
     # run on decompiled TEXT, where a lazy-binding call is spelled after the stub it goes through
     # rather than after the import. Without it those calls are invisible here even though the
     # callee LIST already names them, and a candidate anchored at one grades as "could not locate".
     stub_by_binary = load_stub_names(db_path)
+    # The ``&DAT_<addr>`` keys those helpers (and the library getters) are called with, resolved to
+    # text once (see _load_helper_key_strings): a key spelled that way has no row in the extracted
+    # strings table.
+    helper_key_strings = _load_helper_key_strings(
+        db_path, all_funcs, helpers_by_binary, stub_by_binary
+    )
+    result = scan(db_path, helpers_by_binary=helpers_by_binary)
     # Whether this database carries the call-token bridge (decided per DATABASE, see _db_has_bridge)
     # and which binaries' rows come from an earlier extraction than this scan's.
     db_has_bridge = _db_has_bridge(db_path)
@@ -1571,6 +1629,9 @@ def run_analyzer(
     # Loaded BEFORE the entry index because the cross-binary launch edges are read out of it and
     # feed that index as a third entry source.
     sink_prov_by_func = _load_sink_provenance(db_path)
+    # The same fact for copy sources and path arguments. Only a candidate's OWN record is copied
+    # onto it (see _own_copy_path_records), never the function's whole list.
+    copy_path_prov_by_func = _load_copy_path_provenance(db_path)
     # How each function's boundary was found (functions.origin), copied onto every instance it
     # holds — the direct path and the wrapper path below. Empty for an analysis.db without it.
     function_origin_by_func = _load_function_origin(db_path)
@@ -2028,6 +2089,42 @@ def run_analyzer(
                 evidence_keys.update(
                     _detector_error_keys(detector_errors_by_func, match.func_ref.func_id)
                 )
+                # Neutral, RE-SCAN-STABLE per-instance locator = run + binary/function anchor +
+                # sink-class hit, plus the callsite ordinal when the candidate is about one CALL
+                # rather than the whole function. One function can match multiple sinks (e.g. cmd
+                # and copy) and can hold several calls to one of them; each is a distinct instance,
+                # and the suffix is what keeps their refs apart (it is the single anchor used by
+                # --explain, manual jump-back, and any durable per-ref judgement store — which is
+                # why it must not drift across a re-scan; see build_evidence_ref /
+                # callsite_offset_suffix).
+                evidence_ref = build_evidence_ref(
+                    source_run_id,
+                    suffix=callsite_offset_suffix(
+                        match.sink_class,
+                        callsite_offset,
+                        # legacy ordinal only when the whole DATABASE predates the bridge; in a
+                        # post-bridge database an unaddressable call degrades to the bare class and
+                        # no #index ref is ever emitted (keeps the rekey unambiguous).
+                        None if db_has_bridge else match.sink_callsite_index,
+                    ),
+                    binary_sha256=row.binary_sha256,
+                    binary_name=row.binary_name,
+                    address=row.address,
+                    func_name=match.func_ref.func_name,
+                    func_id=match.func_ref.func_id,
+                )
+                if match.sink_class in ("copy", "path_sink"):
+                    # The copy source's / path argument's def-use record for THIS call only, found
+                    # by the address the read side scopes by (the ref's own). Absent when the ref
+                    # carries no address or the call left no record: the read side then adds
+                    # nothing, exactly as without the field.
+                    own_cp = _own_copy_path_records(
+                        copy_path_prov_by_func.get(match.func_ref.func_id, []),
+                        sink_name,
+                        callsite_abs_addr(evidence_ref),
+                    )
+                    if own_cp:
+                        evidence_keys["copy_path_arg_provenance"] = own_cp
                 # Which sources the function calls, read from the callee list exactly as the
                 # detector read it to set source_class — on every sink axis, not only cmd. Passing
                 # the function name lets an admitted value-getter helper count as a weak source for
@@ -2040,7 +2137,7 @@ def run_analyzer(
                 # needs to confirm the lead, carried beside the source names, never as a claim.
                 evidence_keys.update(
                     _source_keys_keys(
-                        helper_keys_called(row.pseudocode, helpers),
+                        helper_keys_called(row.pseudocode, helpers, stub_names),
                         helper_key_strings,
                         row.binary_id,
                     )
@@ -2069,31 +2166,7 @@ def run_analyzer(
                         exposure_shape=exposure_shape,
                         function_origin=function_origin_by_func.get(match.func_ref.func_id),
                         provenance_level=provenance,
-                        # Neutral, RE-SCAN-STABLE per-instance locator = run + binary/function
-                        # anchor + sink-class hit, plus the callsite ordinal when the candidate is
-                        # about one CALL rather than the whole function. One function can match
-                        # multiple sinks (e.g. cmd and copy) and can hold several calls to one of
-                        # them; each is a distinct instance, and the suffix is what keeps their
-                        # refs apart (it is the single anchor used by --explain, manual jump-back,
-                        # and any durable per-ref judgement store — which is why it must not drift
-                        # across a re-scan; see build_evidence_ref / callsite_offset_suffix).
-                        evidence_ref=build_evidence_ref(
-                            source_run_id,
-                            suffix=callsite_offset_suffix(
-                                match.sink_class,
-                                callsite_offset,
-                                # legacy ordinal only when the whole DATABASE predates the bridge;
-                                # in a post-bridge database an unaddressable call degrades to the
-                                # bare class and no #index ref is ever emitted (keeps the rekey
-                                # unambiguous).
-                                None if db_has_bridge else match.sink_callsite_index,
-                            ),
-                            binary_sha256=row.binary_sha256,
-                            binary_name=row.binary_name,
-                            address=row.address,
-                            func_name=match.func_ref.func_name,
-                            func_id=match.func_ref.func_id,
-                        ),
+                        evidence_ref=evidence_ref,
                         # Candidate locatability: which binary to open in the decompiler. Carried
                         # from the source build so the candidate stays locatable once analysis.db
                         # is gone (atlas is the persistent store). Falls back to the bare name when
@@ -2375,7 +2448,7 @@ def run_analyzer(
                             # Which KEYS the body asks its binary's getters for, by the same
                             # reading the direct candidate path above carries.
                             | _source_keys_keys(
-                                helper_keys_called(f_pseudocode, wc_helpers),
+                                helper_keys_called(f_pseudocode, wc_helpers, wc_stub_names),
                                 helper_key_strings,
                                 f.binary_id,
                             ),

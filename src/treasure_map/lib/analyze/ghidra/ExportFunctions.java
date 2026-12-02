@@ -65,6 +65,11 @@ public class ExportFunctions extends GhidraScript {
     private final Set<String> WRITERS = new HashSet<>();
     private final Map<String, Integer> WRITER_FMTARG = new HashMap<>();
     private final Set<String> TOKENIZERS = new HashSet<>();
+    //   COPY_SRCARG    copy sinks: the SOURCE argument the source fact is recorded for (registry
+    //                  role sink_copy). Not the copy's danger argument: that is its length.
+    //   PATH_ARGS      path sinks: every path argument, first path first (registry role sink_path).
+    private final Map<String, Integer> COPY_SRCARG = new HashMap<>();
+    private final Map<String, int[]> PATH_ARGS = new HashMap<>();
     private static final int PROV_MAX_DEPTH = 2;   // vararg / nested-source recursion cap (the provenance design)
 
     // ---- nvram op lexicon (registry role nvram). Per API:
@@ -86,7 +91,8 @@ public class ExportFunctions extends GhidraScript {
     private static final String[] REGISTRY_HEADER = {
         "name", "role", "op", "key_idx", "name_idx", "val_idx", "fmt_idx", "returns_value", "notes"};
     private static final Set<String> REGISTRY_ROLES = new HashSet<>(Arrays.asList(
-        "sink_cmd", "sink_fmt", "writer", "writer_fmt", "nvram", "tokenizer", "forward_cmd"));
+        "sink_cmd", "sink_fmt", "writer", "writer_fmt", "nvram", "tokenizer", "forward_cmd",
+        "sink_copy", "sink_path"));
     private static final Set<String> NVRAM_OPS = new HashSet<>(Arrays.asList(
         "read", "write", "commit", "getall"));
     private static final Pattern REGISTRY_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
@@ -119,6 +125,7 @@ public class ExportFunctions extends GhidraScript {
         }
         SINK_KEYARG.clear(); WRITERS.clear(); WRITER_FMTARG.clear(); TOKENIZERS.clear();
         NVRAM.clear(); FORWARD_CMD_SINKS.clear(); WRAPPER_BUILDERS.clear();
+        COPY_SRCARG.clear(); PATH_ARGS.clear();
         Set<String> seen = new HashSet<>();
         Map<String, Integer> roleRows = new HashMap<>();
         boolean headerSeen = false;
@@ -189,6 +196,19 @@ public class ExportFunctions extends GhidraScript {
                     case "forward_cmd":
                         FORWARD_CMD_SINKS.add(name);
                         break;
+                    case "sink_copy":
+                    case "sink_path":
+                        if (keyIdx < 0) throw new IllegalStateException("extractor registry line "
+                            + lineno + ": " + role + " needs key_idx");
+                        if (role.equals("sink_copy")) {
+                            if (nameIdx >= 0) throw new IllegalStateException("extractor registry "
+                                + "line " + lineno + ": name_idx applies to sink_path rows only");
+                            COPY_SRCARG.put(name, keyIdx);
+                        } else {
+                            PATH_ARGS.put(name, nameIdx < 0 ? new int[]{keyIdx}
+                                                            : new int[]{keyIdx, nameIdx});
+                        }
+                        break;
                     default:   // nvram
                         if (!NVRAM_OPS.contains(op)) throw new IllegalStateException(
                             "extractor registry line " + lineno + ": bad nvram op '" + op + "'");
@@ -216,7 +236,8 @@ public class ExportFunctions extends GhidraScript {
         // A value built by any writer is not a verbatim forward of a parameter.
         WRAPPER_BUILDERS.addAll(WRITERS);
         println("[ExportFunctions] registry: " + SINK_KEYARG.size() + " sinks, " + WRITERS.size()
-                + " writers, " + NVRAM.size() + " nvram accessors");
+                + " writers, " + NVRAM.size() + " nvram accessors, " + COPY_SRCARG.size()
+                + " copy and " + PATH_ARGS.size() + " path source positions");
     }
 
     // ---- lazy-binding stub names (per binary, optional) ----
@@ -1483,6 +1504,65 @@ public class ExportFunctions extends GhidraScript {
             arr.append(",\"provenance\":").append(prov)
                .append("}");
             sinkIdx++;
+        }
+        arr.append("]");
+        return arr.toString();
+    }
+
+    // copy_path_arg_provenance: where the SOURCE of each copy call and each PATH argument of each
+    // path call comes from, by the same classify() the command / format records use. Its own list
+    // with its own numbering (arg_record_idx), beside sink_provenance and never inside it: the
+    // command / format records and their sink_idx stay exactly what they were. One record per
+    // recorded argument, so a path call with two paths (rename, renameat) gives two. A surfaced
+    // fact only. For a copy the source is not the danger argument (that is the length): the read
+    // side may raise a candidate on a settable key found here, never read it as a constant copy.
+    private String buildCopyPathProvenance(HighFunction hf) {
+        List<PcodeOpAST> ops = new ArrayList<>();
+        Iterator<PcodeOpAST> it = hf.getPcodeOps();
+        while (it.hasNext()) ops.add(it.next());
+
+        List<PcodeOpAST> calls = new ArrayList<>();
+        for (PcodeOpAST op : ops) {
+            int oc = op.getOpcode();
+            if (oc != PcodeOp.CALL && oc != PcodeOp.CALLIND) continue;
+            String cn = calleeNameOf(op);
+            if (cn != null && (COPY_SRCARG.containsKey(cn) || PATH_ARGS.containsKey(cn)))
+                calls.add(op);
+        }
+        if (calls.isEmpty()) return "[]";
+        calls.sort(new Comparator<PcodeOpAST>() {
+            public int compare(PcodeOpAST a, PcodeOpAST b) {
+                return Long.compare(a.getSeqnum().getTarget().getOffset(),
+                                    b.getSeqnum().getTarget().getOffset());
+            }
+        });
+
+        DomCtx dom = new DomCtx(hf);
+        StringBuilder arr = new StringBuilder("[");
+        int recordIdx = 0;
+        boolean first = true;
+        for (PcodeOpAST call : calls) {
+            String cn = calleeNameOf(call);
+            // A name in both roles would be read as a copy: no name is today.
+            boolean isCopy = COPY_SRCARG.containsKey(cn);
+            int[] positions = isCopy ? new int[]{COPY_SRCARG.get(cn)} : PATH_ARGS.get(cn);
+            String role = isCopy ? "copy_src" : "path";
+            for (int argIdx : positions) {
+                Varnode arg = (argIdx + 1 < call.getNumInputs()) ? call.getInput(argIdx + 1) : null;
+                String prov = (arg == null)
+                        ? "{\"kind\":\"unresolved\",\"note\":\"arg_absent\"}"
+                        : classify(arg, call, ops, dom, 0);
+                if (!first) arr.append(",");
+                first = false;
+                arr.append("{\"arg_record_idx\":").append(recordIdx)
+                   .append(",\"sink\":\"").append(esc(cn)).append("\"")
+                   .append(",\"sink_addr\":\"").append(esc(addr0x(call))).append("\"")
+                   .append(",\"arg_idx\":").append(argIdx)
+                   .append(",\"arg_role\":\"").append(role).append("\"")
+                   .append(",\"provenance\":").append(prov)
+                   .append("}");
+                recordIdx++;
+            }
         }
         arr.append("]");
         return arr.toString();
@@ -3603,6 +3683,16 @@ public class ExportFunctions extends GhidraScript {
             detectorErrors.add("sink_provenance");
         }
 
+        // copy_path_arg_provenance: the same def-use fact for each copy call's source and each path
+        // call's path argument(s), in its own list. Additive evidence, never a gate.
+        String copyPathProv = "[]";
+        try {
+            if (hf != null) copyPathProv = buildCopyPathProvenance(hf);
+        } catch (Throwable ignore) {
+            copyPathProv = "[]";
+            detectorErrors.add("copy_path_provenance");
+        }
+
         // per-function nvram read/write ops. Additive evidence, never a gate.
         String nvramOps = "[]";
         try {
@@ -3686,6 +3776,7 @@ public class ExportFunctions extends GhidraScript {
                  .append("\"callees\":")     .append(calleesArr).append(",")
                  .append("\"callees_truncated\":").append(calleesTruncated).append(",")
                  .append("\"sink_provenance\":").append(sinkProv).append(",")
+                 .append("\"copy_path_provenance\":").append(copyPathProv).append(",")
                  .append("\"nvram_ops\":")   .append(nvramOps)
                  .append(nvramWrapper)       // ",\"nvram_wrapper\":{...}" or ""
                  .append(wrapperCallArgs)    // ",\"wrapper_call_args\":[...]"

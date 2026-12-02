@@ -4,7 +4,8 @@
 
 The Ghidra extraction pass builds every callee-name list it recognises — command and format-string
 sinks with their key argument, buffer writers, printf-family writer format positions, tokenizers,
-nvram accessors, shell-forwarding sinks — from that one file at run time. This module parses the
+nvram accessors, shell-forwarding sinks, the source argument of copy sinks and the path arguments of
+path sinks — from that one file at run time. This module parses the
 SAME file, by the same rules, so the read side can derive its own lists from it or check them
 against it. Two hand-kept copies of a name list drift silently: a writer the extractor learns that
 the read side never hears of, or the reverse. One file, read by both, is what stops that.
@@ -40,7 +41,17 @@ HEADER: tuple[str, ...] = (
 )
 
 ROLES: frozenset[str] = frozenset(
-    {"sink_cmd", "sink_fmt", "writer", "writer_fmt", "nvram", "tokenizer", "forward_cmd"}
+    {
+        "sink_cmd",
+        "sink_fmt",
+        "writer",
+        "writer_fmt",
+        "nvram",
+        "tokenizer",
+        "forward_cmd",
+        "sink_copy",
+        "sink_path",
+    }
 )
 NVRAM_OPS: frozenset[str] = frozenset({"read", "write", "commit", "getall"})
 
@@ -76,6 +87,12 @@ class ExtractorNames:
     tokenizer: frozenset[str]
     forward_cmd: frozenset[str]
     nvram: Mapping[str, NvramSpec]
+    # The argument of a copy sink the extractor records a source fact for: where the copied bytes
+    # come from. NOT the copy's danger argument (that is its length): a record here may raise a
+    # candidate, never show a copy constant.
+    sink_copy: Mapping[str, int]
+    # The path arguments of a path sink, first path first (rename and renameat carry two).
+    sink_path: Mapping[str, tuple[int, ...]]
 
     @property
     def writers(self) -> frozenset[str]:
@@ -122,6 +139,8 @@ def parse_registry(text: str) -> ExtractorNames:
     tokenizer: set[str] = set()
     forward_cmd: set[str] = set()
     nvram: dict[str, NvramSpec] = {}
+    sink_copy: dict[str, int] = {}
+    sink_path: dict[str, tuple[int, ...]] = {}
     seen: set[tuple[str, str]] = set()
     header_seen = False
 
@@ -168,6 +187,15 @@ def parse_registry(text: str) -> ExtractorNames:
             tokenizer.add(name)
         elif role == "forward_cmd":
             forward_cmd.add(name)
+        elif role in ("sink_copy", "sink_path"):
+            if key_idx < 0:
+                raise RegistryError(f"line {lineno}: {role} needs key_idx")
+            if role == "sink_copy":
+                if name_idx >= 0:
+                    raise RegistryError(f"line {lineno}: name_idx applies to sink_path rows only")
+                sink_copy[name] = key_idx
+            else:
+                sink_path[name] = (key_idx,) if name_idx < 0 else (key_idx, name_idx)
         else:  # nvram
             if op not in NVRAM_OPS:
                 raise RegistryError(f"line {lineno}: nvram op must be one of {sorted(NVRAM_OPS)}")
@@ -189,6 +217,8 @@ def parse_registry(text: str) -> ExtractorNames:
         "tokenizer": tokenizer,
         "forward_cmd": forward_cmd,
         "nvram": nvram,
+        "sink_copy": sink_copy,
+        "sink_path": sink_path,
     }
     empty = sorted(role for role, group in groups.items() if not group)
     if empty:
@@ -203,6 +233,8 @@ def parse_registry(text: str) -> ExtractorNames:
         tokenizer=frozenset(tokenizer),
         forward_cmd=frozenset(forward_cmd),
         nvram=MappingProxyType(nvram),
+        sink_copy=MappingProxyType(sink_copy),
+        sink_path=MappingProxyType(sink_path),
     )
 
 

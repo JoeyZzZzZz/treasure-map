@@ -568,12 +568,14 @@ _HANDOFF_LABELS: tuple[str, ...] = (
     "candidate (tmap facts)",
     "dimensions (tmap facts)",
     "sink argument provenance (tmap facts)",
+    "copy/path source provenance (tmap facts)",
     "recorded chain",
     "recorded verification gaps",
 )
 _CANDIDATE = "candidate (tmap facts)"
 _DIMENSIONS = "dimensions (tmap facts)"
 _PROVENANCE = "sink argument provenance (tmap facts)"
+_COPY_PATH_PROVENANCE = "copy/path source provenance (tmap facts)"
 # The subject kinds of a candidate's block: a one-sided binary's candidate in a run pair's
 # hand-off, one run's candidate in a scan's.
 PRESENCE_CANDIDATE_SUBJECT = "presence_candidate"
@@ -1566,6 +1568,12 @@ def _candidate_fact_lines(atlas: Any, ref: str) -> list[str]:
             )
     else:
         lines.append(_cell(_PROVENANCE, "none recorded"))
+    copy_path = list(ex.copy_path_provenance_summary or ())
+    if copy_path:
+        # A copy / path candidate's own source records: at most a few, never cut.
+        lines.append(f"- {_COPY_PATH_PROVENANCE}: {len(copy_path)}")
+        for s in copy_path:
+            lines.append(f"  - {_inline(json.dumps(s, sort_keys=True, default=str))}")
     return lines
 
 
