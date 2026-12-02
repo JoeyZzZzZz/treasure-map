@@ -71,7 +71,8 @@ _RULES: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "form",
-        # [^>]* matches across newlines (character class, not .)
+        # [^>]* matches across newlines (character class, not .). Searched only up to the text's
+        # last '>' (see _closed_end).
         re.compile(r"""<form\b([^>]*)>""", re.IGNORECASE),
     ),
     (
@@ -104,10 +105,12 @@ _TEXTAREA_TAG_RE = re.compile(r"""<textarea\b([^>]*)>""", re.IGNORECASE)
 _SELECT_TAG_RE = re.compile(r"""<select\b([^>]*)>""", re.IGNORECASE)
 # A JS assignment that WRITES a form field's value (the field is scripted, hence settable).
 _JS_FORM_ASSIGN_RE = re.compile(r"""\bdocument\.form\.([A-Za-z0-9_]+)\.value\s*=""", re.IGNORECASE)
-# The same write through the forms collection: document.forms[<index or name>].<field>.value
-_JS_FORMS_ASSIGN_RE = re.compile(
-    r"""\bdocument\.forms\[[^\]\n]*\]\.([A-Za-z0-9_]+)\.value\s*\+?=(?!=)""", re.IGNORECASE
-)
+# The same write through the forms collection, document.forms[<index or name>].<field>.value = or
+# +=, with no ']' or newline inside the brackets. It is read in two steps (_forms_assign_names):
+# the opening, then the tail at the first ']' or newline after it.
+_JS_FORMS_OPEN_RE = re.compile(r"""\bdocument\.forms\[""", re.IGNORECASE)
+_JS_FORMS_TAIL_RE = re.compile(r"""\]\.([A-Za-z0-9_]+)\.value\s*\+?=(?!=)""", re.IGNORECASE)
+_JS_FORMS_INDEX_END_RE = re.compile(r"""[\]\n]""")
 # Any <object>.<name>.value write. Too wide alone: it counts only for the name of a hidden input.
 _JS_VALUE_ASSIGN_RE = re.compile(r"""\.([A-Za-z0-9_]+)\.value\s*\+?=(?!=)""")
 # An object literal that opens with a constant name and then a value: {name:'x', value:...}. A
@@ -128,6 +131,48 @@ _NVRAM_ASCII_RE = re.compile(
 # (the script rules in _extract_form_fields). A submit / image input stays: it names a value the
 # form sends. (A <button> tag is not read here at all.)
 _NOT_ENTRY_INPUT_TYPES = frozenset({"hidden", "button", "reset"})
+
+
+def _closed_end(text: str) -> int:
+    """The end of the span a tag rule (``<tag``, any attributes, ``>``) can match in: just past
+    the text's last '>'.
+
+    Such a rule matches from a tag's start to the next '>', so a tag that starts after the last '>'
+    can never match. Searching up to here gives the same matches, and keeps a text with many tags
+    left open from being scanned to its end once per tag, which takes time in the square of its
+    length."""
+    return text.rfind(">") + 1
+
+
+def _forms_assign_names(text: str) -> list[str]:
+    """The field names ``document.forms[...].<name>.value`` is assigned to (= or +=), in order.
+
+    The same matches as one pattern (the opening, anything but ']' or a newline, then the tail)
+    searched left to right, read in two steps so that the time stays linear. One pattern would scan
+    from every opening to the first ']' or newline after it and read the tail there, again for each
+    opening that shares that end; here the end is found once for them all and its tail read once.
+    """
+    names: list[str] = []
+    resume = 0  # a match consumes its text: an opening inside it is not tried
+    index_end = -1  # the first ']' or newline at or after the latest opening
+    failed_at = -1  # an index end whose tail did not match
+    for opening in _JS_FORMS_OPEN_RE.finditer(text):
+        if opening.start() < resume:
+            continue
+        if index_end < opening.end():
+            found = _JS_FORMS_INDEX_END_RE.search(text, opening.end())
+            if found is None:
+                break  # no later opening has a ']' either
+            index_end = found.start()
+        if index_end == failed_at:
+            continue
+        tail = _JS_FORMS_TAIL_RE.match(text, index_end)
+        if tail is None:
+            failed_at = index_end
+            continue
+        names.append(tail.group(1))
+        resume = tail.end()
+    return names
 
 
 def _extract_form_fields(text: str) -> list[tuple[str, str]]:
@@ -174,8 +219,9 @@ def _extract_form_fields(text: str) -> list[tuple[str, str]]:
             if kw not in taken:
                 emit(kw, rule)
 
+    closed = _closed_end(text)
     hidden: list[str] = []
-    for attrs in _INPUT_TAG_RE.findall(text):
+    for attrs in _INPUT_TAG_RE.findall(text, 0, closed):
         tm = _TYPE_ATTR_RE.search(attrs)
         input_type = tm.group(1).lower() if tm else None
         nm = _NAME_ATTR_RE.search(attrs)
@@ -184,17 +230,17 @@ def _extract_form_fields(text: str) -> list[tuple[str, str]]:
         if input_type in _NOT_ENTRY_INPUT_TYPES:
             continue  # not collected by its tag alone (see _NOT_ENTRY_INPUT_TYPES)
         emit(nm.group(1) if nm else None, "input")
-    for attrs in _TEXTAREA_TAG_RE.findall(text):
+    for attrs in _TEXTAREA_TAG_RE.findall(text, 0, closed):
         nm = _NAME_ATTR_RE.search(attrs)
         emit(nm.group(1) if nm else None, "textarea")
-    for attrs in _SELECT_TAG_RE.findall(text):
+    for attrs in _SELECT_TAG_RE.findall(text, 0, closed):
         nm = _NAME_ATTR_RE.search(attrs)
         emit(nm.group(1) if nm else None, "select")
     for kw in _JS_FORM_ASSIGN_RE.findall(text):
         emit(kw, "js_assign")
     for kw in _NVRAM_ASCII_RE.findall(text):
         emit(kw, "nvram_ascii")
-    emit_new(_JS_FORMS_ASSIGN_RE.findall(text), "js_assign")
+    emit_new(_forms_assign_names(text), "js_assign")
     filled = set(_JS_VALUE_ASSIGN_RE.findall(text))
     emit_new((kw for kw in hidden if kw in filled), "js_hidden_fill")
     emit_new((m.group(3) for m in _JS_NAME_VALUE_RE.finditer(text)), "js_name_value")
@@ -257,8 +303,10 @@ def _ingest_web_asset(conn: sqlite3.Connection, file_id: int, f: NonBinaryFile) 
     seen: set[str] = set()  # dedup on path; rule order ensures specific rules win
     rows: list[tuple[int, str, str | None, str, str]] = []
 
+    closed = _closed_end(text)
     for source, pattern in _RULES:
-        for m in pattern.finditer(text):
+        end = closed if source == "form" else len(text)
+        for m in pattern.finditer(text, 0, end):
             method: str | None = None
             path: str | None = None
 

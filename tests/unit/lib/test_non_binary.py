@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import lzma
+import random
+import re
+import time
 import tracemalloc
 from pathlib import Path
 
@@ -30,6 +33,7 @@ from treasure_map.lib.analyze.non_binary.shell_script import (
 from treasure_map.lib.analyze.non_binary.web_asset import (
     _detect_web_asset,
     _extract_form_fields,
+    _forms_assign_names,
     _ingest_web_asset,
 )
 from treasure_map.lib.storage.connection import open_db
@@ -1524,3 +1528,132 @@ def test_a_later_rule_adds_only_names_no_earlier_rule_collected(
 
     MUTATION (verified RED, one pair each): let a rule ignore the names one earlier rule took."""
     assert _extract_form_fields(page) == expected
+
+
+# ── scanning time: a text built so that one pattern would rescan it once per start ──────────
+
+# The forms-collection write as one pattern: what the two-step reading must match exactly.
+_ONE_PATTERN_FORMS_ASSIGN_RE = re.compile(
+    r"""\bdocument\.forms\[[^\]\n]*\]\.([A-Za-z0-9_]+)\.value\s*\+?=(?!=)""", re.IGNORECASE
+)
+_FORMS_PIECES = [
+    "document.forms[",
+    "Document.FORMS[",
+    "xdocument.forms[",
+    "]",
+    "[",
+    "\n",
+    " ",
+    ".",
+    "a",
+    "b1",
+    "0",
+    ".value",
+    ".VALUE",
+    "=",
+    "==",
+    "+=",
+    "+==",
+    "===",
+    "document.forms[0].f.value = 1;",
+]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("document.forms[document.forms[0].a.value = 1", id="opening_inside_a_match"),
+        pytest.param("document.forms[0\n].a.value = 1", id="newline_in_the_brackets"),
+        pytest.param(
+            "document.forms[0].a.value == 1 document.forms[1].b.value = 1", id="failed_then_match"
+        ),
+        pytest.param(
+            "document.forms[document.forms[x] document.forms[1].c.value=1", id="shared_end_fails"
+        ),
+        pytest.param("document.forms[0].a.value=1document.forms[0].b.value=2", id="back_to_back"),
+        pytest.param("document.forms[", id="never_closed"),
+    ],
+)
+def test_the_forms_write_is_read_as_the_one_pattern_reads_it(text: str) -> None:
+    """The two-step reading of ``document.forms[...].<name>.value =`` gives the same names, in the
+    same order, as the one pattern searched left to right, on the shapes where the two could part:
+    an opening inside a match, a newline before the ']', openings sharing one ']'.
+
+    MUTATION (verified RED): try an opening inside an earlier match -> opening_inside_a_match; let a
+    newline end nothing -> newline_in_the_brackets; keep a failed end for a later opening whose
+    end differs -> failed_then_match."""
+    assert _forms_assign_names(text) == _ONE_PATTERN_FORMS_ASSIGN_RE.findall(text)
+
+
+def test_the_forms_write_matches_the_one_pattern_on_random_texts() -> None:
+    """The same agreement on 2000 random texts made of the pattern's pieces.
+
+    MUTATION (verified RED): each of the three above."""
+    rnd = random.Random(20261201)
+    for _ in range(2000):
+        soup = "".join(rnd.choice(_FORMS_PIECES) for _ in range(rnd.randint(0, 30)))
+        assert _forms_assign_names(soup) == _ONE_PATTERN_FORMS_ASSIGN_RE.findall(soup), soup
+
+
+def test_a_tag_closed_by_the_last_character_is_read(tmp_path: Path) -> None:
+    """A tag rule searches only up to just past the text's last '>': a tag that ends the text is
+    read, a tag left open after it changes nothing, and the rules that do not end in '>' (a fetch
+    call here) still read the whole text.
+
+    MUTATION (verified RED): stop before the last '>' -> the fields and the form endpoint; search
+    every endpoint rule only up to the last '>' -> the fetch endpoint."""
+    page = '<form action="/goform/a"><select name="s"><textarea name="t"><input name="i">'
+    assert _extract_form_fields(page + "<input name=open") == [
+        ("i", "input"),
+        ("t", "textarea"),
+        ("s", "select"),
+    ]
+    conn = open_db(tmp_path / "analysis.db")
+    form_last = '<input name="i"><form action="/goform/a">'
+    f = _make_file(tmp_path, "page.html", form_last + "fetch('/api/b')")
+    file_id = _insert_nbf(conn, "web_asset", "html", f)
+    assert _ingest_web_asset(conn, file_id, f) == 2
+    paths = [r[0] for r in conn.execute("SELECT path FROM web_endpoints ORDER BY id")]
+    conn.close()
+    assert paths == ["/api/b", "/goform/a"]
+
+
+_SIZE = 256 * 1024
+_SLOW_SHAPES = {
+    "input": "<input " * (_SIZE // 7),
+    "textarea": "<textarea " * (_SIZE // 10),
+    "select": "<select " * (_SIZE // 8),
+    "forms_never_closed": "document.forms[" * (_SIZE // 15),
+    "forms_sharing_one_end": "document.forms[" * (_SIZE // 15) + "]",
+    "forms_sharing_one_tail": "document.forms[" * (_SIZE // 30) + "].a.value" + " " * (_SIZE // 2),
+}
+
+
+@pytest.mark.parametrize("shape", list(_SLOW_SHAPES))
+def test_a_text_built_to_be_rescanned_is_read_in_linear_time(shape: str) -> None:
+    """256 KB of tags left open, or of forms-collection openings that share one end, is read in
+    well under a second (one pattern searched over the whole text took several seconds: the time
+    grows with the square of the length, and a pack may unpack to 32 MiB).
+
+    MUTATION (verified RED): search a tag rule over the whole text -> input / textarea / select;
+    search on past the last opening with no end -> forms_never_closed; search the end again for
+    each opening -> forms_sharing_one_end; read a failed tail again -> forms_sharing_one_tail."""
+    start = time.monotonic()
+    _extract_form_fields(_SLOW_SHAPES[shape])
+    elapsed = time.monotonic() - start
+    assert elapsed < 1.0, f"{shape}: {elapsed:.2f}s"
+
+
+def test_a_page_of_forms_left_open_is_ingested_in_linear_time(tmp_path: Path) -> None:
+    """The form endpoint rule, like the field tag rules, reads 256 KB of ``<form`` left open in
+    well under a second.
+
+    MUTATION (verified RED): search the form rule over the whole text."""
+    conn = open_db(tmp_path / "analysis.db")
+    f = _make_file(tmp_path, "page.html", "<form " * (_SIZE // 6))
+    file_id = _insert_nbf(conn, "web_asset", "html", f)
+    start = time.monotonic()
+    _ingest_web_asset(conn, file_id, f)
+    elapsed = time.monotonic() - start
+    conn.close()
+    assert elapsed < 1.0, f"{elapsed:.2f}s"
