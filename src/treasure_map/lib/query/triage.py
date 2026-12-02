@@ -3071,7 +3071,8 @@ def _candidate_in_run(
     callsite_addr = callsite_abs_addr(row["evidence_ref"])
     # The resolved nvram key for the source_writability layer: a recognized nvram accessor — a
     # direct getter (NVRAM_GETTERS) OR an analyzer thin wrapper (wrapper_names) — first, else the
-    # first web-settable key the verdict found reaching the sink. Wrapper-aware so a key read
+    # first web-settable key the verdict found reaching the sink, else, for a copy / path candidate,
+    # the key in its own source record. Wrapper-aware so a key read
     # through a shared accessor (the common case) still shows in source_writability and the
     # nvram-source view, coherent with the controllability reading.
     nvram_key = _nvram_source_key(fe, wrapper_names, sink_anchor, callsite_addr=callsite_addr)
@@ -3080,6 +3081,15 @@ def _candidate_in_run(
             conn, fe, sink_anchor, callsite_addr=callsite_addr
         )
         nvram_key = web_keys[0] if web_keys else None
+    if nvram_key is None and sink_anchor in COPY | PATH_SINK:
+        # A copy / path candidate: the key its OWN source record carries (the record the
+        # promote-only controllability step reads, same scope), so source_writability and the
+        # nvram-source view name the key controllability names. Neither enters the sort.
+        proven, likely = _copy_path_settable_keys(
+            conn, fe, sink_anchor, wrapper_names, callsite_addr=callsite_addr
+        )
+        found = proven or likely
+        nvram_key = found[0] if found else None
     # ★ Reachability lead (iron-law-safe): is this candidate's function the callee of a string-keyed
     # edge (a strcmp ladder / static table gates it behind an attacker-influenceable key)? This
     # ANNOTATES the reachability note with the key lead; it NEVER flips reachability to proven —

@@ -35,6 +35,7 @@ from treasure_map.lib.hunt.refs import _norm_offset, build_evidence_ref, callsit
 from treasure_map.lib.pattern.extractor_names import REGISTRY
 from treasure_map.lib.pattern.sink_vocabulary import COPY, PATH_SINK_ARG, PATH_SINK_EXTRA_ARGS
 from treasure_map.lib.query import explain_candidate, get_sink_provenance, triage
+from treasure_map.lib.query.triage import _sort_atoms
 from treasure_map.lib.storage.connection import open_db
 
 _ENTRY = 0x401000
@@ -627,3 +628,42 @@ def test_a_failed_copy_path_detector_leaves_a_length_proof_standing(tmp_path: Pa
         flow_evidence=json.dumps(ev)))  # fmt: skip
     conn.close()
     assert _readings(tmp_path)[ref] == ("proven", "constant")
+
+
+def test_source_writability_names_the_key_of_the_own_record(tmp_path: Path) -> None:
+    """A copy candidate raised on its own record's web-settable key shows that key as its nvram
+    source and source_writability proven:web_settable; a length-proven copy with the same record
+    shows the key too, stays proven:constant, and has the same sort atoms as without the record
+    (source_writability does not enter the sort). A sibling call's record names nothing.
+
+    MUTATION (verified RED): drop the copy/path fallback for the nvram key."""
+    conn = _atlas(tmp_path)
+    raised, bounded, plain = _ref("copy", 0x401010), _ref("copy", 0x401020), _ref("copy", 0x401030)
+    bounded_plain, sibling = _ref("copy", 0x401040), _ref("copy", 0x401050)
+    _add(
+        conn, sink="memcpy", ref=raised, records=[_rec("memcpy", 0x401010, _getter("rpt_comment"))]
+    )
+    _add(conn, sink="memcpy", ref=bounded, blocking="const_size",
+         records=[_rec("memcpy", 0x401020, _getter("rpt_comment"))])  # fmt: skip
+    _add(conn, sink="memcpy", ref=plain, records=None)
+    _add(conn, sink="memcpy", ref=bounded_plain, blocking="const_size", records=None)
+    _add(conn, sink="memcpy", ref=sibling,
+         records=[_rec("memcpy", 0x401090, _getter("rpt_comment"))])  # fmt: skip
+    conn.close()
+    conn = open_atlas(tmp_path / "atlas.db")
+    try:
+        cands = {c.evidence_ref: c for c in triage(conn)}
+    finally:
+        conn.close()
+
+    def sw(ref: str) -> tuple[str, str]:
+        d = cands[ref].dim("source_writability")
+        return (d.state, d.value)
+
+    assert cands[raised].nvram_source_key == "rpt_comment"
+    assert sw(raised) == ("proven", "web_settable")
+    assert sw(bounded) == ("proven", "web_settable")
+    assert cands[bounded].dim("controllability").value == "constant"
+    assert _sort_atoms(cands[bounded], None) == _sort_atoms(cands[bounded_plain], None)
+    assert sw(plain) == sw(sibling) == ("excluded", "n/a")
+    assert cands[sibling].nvram_source_key is None
