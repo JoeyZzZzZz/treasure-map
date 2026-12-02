@@ -347,7 +347,11 @@ def _load_detector_errors(db_path: Path | str) -> dict[int, list[str]]:
     return out
 
 
-def _mint_out_of_body_anchors(atlas: sqlite3.Connection, source_run_id: str) -> int:
+def _mint_out_of_body_anchors(
+    atlas: sqlite3.Connection,
+    source_run_id: str,
+    pending_copy_path: Mapping[tuple[str, str, int], list[dict[str, Any]]] | None = None,
+) -> int:
     """Give each call that only bare (out-of-body) candidates name one formal, offset-carrying
     anchor — the claimant with the lowest function entry (refs.mint_out_of_body_refs). Runs inside
     the run's write transaction, after every candidate of the run is written; drops no row.
@@ -358,16 +362,23 @@ def _mint_out_of_body_anchors(atlas: sqlite3.Connection, source_run_id: str) -> 
     ``anchor_degraded: out_of_body`` and ``callsite_addr`` as the facts of where the call lies. The
     other claimants keep their bare ref and ``callsite_located: false``.
 
+    A minted copy / path row also gets its own copy_path_arg_provenance record here, from
+    ``pending_copy_path`` (keyed by bare ref, sink and the recovered call address): the hunt writes
+    a candidate's record by the address its FINAL ref names, the same address the read side scopes
+    by, and a bare ref names none until this pass. A claimant left bare gets none.
+
     Only rows that can be claimants (``out_of_body`` in their evidence) have their evidence parsed;
     every other row contributes its ref alone (an offset ref marks its call as already anchored)."""
     rows: list[tuple[Hashable, str, dict[str, Any]]] = []
     evidence_of: dict[Hashable, dict[str, Any]] = {}
-    for iid, ref, flow in atlas.execute(
-        "SELECT instance_id, evidence_ref,"
+    ref_sink: dict[Hashable, tuple[str, str]] = {}
+    for iid, ref, sink, flow in atlas.execute(
+        "SELECT instance_id, evidence_ref, sink_anchor,"
         " CASE WHEN instr(flow_evidence, 'out_of_body') > 0 THEN flow_evidence END"
         " FROM instance WHERE source_run_id = ?",
         (source_run_id,),
     ):
+        ref_sink[iid] = (ref or "", sink or "")
         evidence: Any = {}
         if flow:
             try:
@@ -383,6 +394,11 @@ def _mint_out_of_body_anchors(atlas: sqlite3.Connection, source_run_id: str) -> 
     updates = []
     for iid, ref in minted.items():
         located = {**evidence_of[iid], "callsite_located": True}
+        addr = callsite_abs_addr(ref)
+        bare, sink = ref_sink[iid]
+        own = (pending_copy_path or {}).get((bare, sink, addr)) if addr is not None else None
+        if own:
+            located["copy_path_arg_provenance"] = own
         updates.append((ref, json.dumps(located, sort_keys=True), iid))
     atlas.executemany(
         "UPDATE instance SET evidence_ref = ?, flow_evidence = ? WHERE instance_id = ?", updates
@@ -1633,6 +1649,9 @@ def run_analyzer(
     # The same fact for copy sources and path arguments. Only a candidate's OWN record is copied
     # onto it (see _own_copy_path_records), never the function's whole list.
     copy_path_prov_by_func = _load_copy_path_provenance(db_path)
+    # Records of out_of_body copy / path candidates, held until their refs are minted (see
+    # _mint_out_of_body_anchors).
+    pending_copy_path: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
     # How each function's boundary was found (functions.origin), copied onto every instance it
     # holds — the direct path and the wrapper path below. Empty for an analysis.db without it.
     function_origin_by_func = _load_function_origin(db_path)
@@ -2119,13 +2138,19 @@ def run_analyzer(
                     # by the address the read side scopes by (the ref's own). Absent when the ref
                     # carries no address or the call left no record: the read side then adds
                     # nothing, exactly as without the field.
-                    own_cp = _own_copy_path_records(
-                        copy_path_prov_by_func.get(match.func_ref.func_id, []),
-                        sink_name,
-                        callsite_abs_addr(evidence_ref),
-                    )
+                    func_cp = copy_path_prov_by_func.get(match.func_ref.func_id, [])
+                    ref_addr = callsite_abs_addr(evidence_ref)
+                    own_cp = _own_copy_path_records(func_cp, sink_name, ref_addr)
                     if own_cp:
                         evidence_keys["copy_path_arg_provenance"] = own_cp
+                    elif ref_addr is None and evidence_keys.get("anchor_degraded") == "out_of_body":
+                        # A bare ref now, which _mint_out_of_body_anchors may give an address once
+                        # every candidate is written: keep this call's record for that pass, keyed
+                        # by what the minted ref will name.
+                        oob_addr = _addr_to_int(evidence_keys.get("callsite_addr"))
+                        oob_cp = _own_copy_path_records(func_cp, sink_name, oob_addr)
+                        if oob_cp and oob_addr is not None and sink_name is not None:
+                            pending_copy_path[(evidence_ref, sink_name, oob_addr)] = oob_cp
                 # Which sources the function calls, read from the callee list exactly as the
                 # detector read it to set source_class — on every sink axis, not only cmd. Passing
                 # the function name lets an admitted value-getter helper count as a weak source for
@@ -2462,7 +2487,7 @@ def run_analyzer(
                 instances_written += 1
                 wrapper_propagated += 1
                 by_status["unknown"] += 1
-            _mint_out_of_body_anchors(atlas, source_run_id)
+            _mint_out_of_body_anchors(atlas, source_run_id, pending_copy_path)
             recompute_device_spread(atlas, touched_patterns)
         # The instance write committed cleanly: mark the run 'complete' + record its analysis
         # counts. Reached only if the transaction above did NOT raise (an exception skips this and

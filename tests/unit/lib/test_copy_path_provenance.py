@@ -532,3 +532,98 @@ def test_a_candidate_with_no_address_gets_no_copy_path_field(tmp_path: Path) -> 
     ref, fe = str(rows[0][0]), json.loads(rows[0][1])
     assert ref.endswith("@copy")
     assert "copy_path_arg_provenance" not in fe
+
+
+def test_a_minted_out_of_body_anchor_gets_its_own_record_and_a_bare_claimant_none(
+    tmp_path: Path,
+) -> None:
+    """Two functions reach one memcpy at 0x409020 outside their bodies. The lower entry (Inl) is
+    minted the call's anchor and so names its address: it carries its OWN function's record for that
+    call, which get_sink_provenance then shows; Late stays bare (no address) and carries none.
+
+    MUTATION (verified RED): skip the record on minting -> Inl's anchor has none; take the record
+    from the pending set by address alone -> the wrong function's record."""
+    inl_pc = "void Inl(char *a,char *b,int n) {\n  memcpy(a,b,n);\n}\n"
+    inl = _bridged(
+        "Inl", 0x401000, inl_pc, ["memcpy"],
+        body=(0x401000, 0x401100), addr_of={"memcpy": [0x409020]},
+    )  # fmt: skip
+    late = _bridged(
+        "Late", 0x405000, "void Late(char *a,char *b) {\n  memcpy(a,b,8);\n}\n", ["memcpy"],
+        body=(0x405000, 0x405100), addr_of={"memcpy": [0x409020]},
+    )  # fmt: skip
+    db = _make_db(tmp_path, [{"name": "httpd", "funcs": [inl, late]}])
+    conn = sqlite3.connect(db)
+    for name, key in (("Inl", "rpt_comment"), ("Late", "wl_ssid")):
+        conn.execute(
+            "UPDATE functions SET copy_path_provenance = ? WHERE name = ?",
+            (json.dumps([_rec("memcpy", 0x409020, _getter(key))]), name),
+        )
+    conn.commit()
+    conn.close()
+    atlas = tmp_path / "atlas.db"
+    run_analyzer(db, atlas, source_run_id="run_o")
+    a = open_atlas(atlas)
+    try:
+        rows = {
+            str(r[0]): (str(r[1]), json.loads(r[2]))
+            for r in a.execute(
+                "SELECT source_anchor, evidence_ref, flow_evidence FROM instance"
+                " WHERE source_run_id = 'run_o'"
+            )
+        }
+    finally:
+        a.close()
+    inl_ref, inl_ev = rows["Inl"]
+    late_ref, late_ev = rows["Late"]
+    assert inl_ref.endswith("00401000@copy@0x008020") and inl_ev["callsite_located"] is True
+    assert [r["provenance"]["const_args"] for r in inl_ev["copy_path_arg_provenance"]] == [
+        ["rpt_comment"]
+    ]
+    assert late_ref.endswith("00405000@copy")
+    assert "copy_path_arg_provenance" not in late_ev
+    # the read side, scoping by the minted ref's own address, finds that record
+    a = open_atlas(atlas)
+    try:
+        shown = get_sink_provenance(a, inl_ref)
+    finally:
+        a.close()
+    assert [r["sink_addr"] for r in shown["copy_path_records"]] == ["0x409020"]
+
+
+def test_an_addressed_candidate_with_only_another_calls_record_reads_as_without(
+    tmp_path: Path,
+) -> None:
+    """An addressed copy candidate whose evidence holds only another call's record (same sink, same
+    function, a settable key): nothing is its own, so the reading is the one without the field.
+
+    MUTATION (verified RED): fall back to every record when the candidate has none of its own."""
+    conn = _atlas(tmp_path)
+    mine, control = _ref("copy", 0x401010), _ref("copy", 0x401050)
+    _add(conn, sink="memcpy", ref=mine,
+         records=[_rec("memcpy", 0x401030, _getter("rpt_comment"))])  # fmt: skip
+    _add(conn, sink="memcpy", ref=control, records=None)
+    conn.close()
+    got = _readings(tmp_path)
+    assert got[mine] == got[control]
+    assert got[mine][1] != "controllable"
+
+
+def test_a_failed_copy_path_detector_leaves_a_length_proof_standing(tmp_path: Path) -> None:
+    """A const_size copy whose function's copy/path detector threw stays proven:constant: those
+    records only ever raise a candidate, so their absence is no reason to doubt a length proof.
+
+    MUTATION (verified RED): map copy_path_provenance to controllability in _DETECTOR_DIMENSIONS."""
+    conn = _atlas(tmp_path)
+    ref = _ref("copy", 0x401010)
+    pattern = upsert_pattern(conn, source_class="unknown", sink_class="copy",
+                             call_sequence_shape="source->...->sink", structural_fingerprint="fpd",
+                             fingerprint_algo_version="callseq-v1")  # fmt: skip
+    ev = {"source_kind": "unknown", "detector_errors": ["copy_path_provenance"]}
+    add_instance(conn, InstanceRow(
+        pattern_id=pattern, pseudocode_hash="hd", source_anchor="fnd", sink_anchor="memcpy",
+        source_run_id=_RUN, reachability_status="unknown", blocking_mechanism="const_size",
+        provenance_level="L0", evidence_ref=ref, scope_origin="intra", origin="unknown",
+        flow_evidence=json.dumps(ev)))  # fmt: skip
+    conn.close()
+    assert _readings(tmp_path)[ref] == ("proven", "constant")
