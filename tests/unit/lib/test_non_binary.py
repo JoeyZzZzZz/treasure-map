@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import lzma
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -1300,6 +1301,25 @@ def test_a_compressed_page_is_a_packed_web_asset(tmp_path: Path, name: str, fmt:
     assert _detect_web_asset(gone) is None
 
 
+@pytest.mark.parametrize(
+    "markup",
+    [
+        pytest.param(b"<Form name=x></form>", id="form"),
+        pytest.param(b"<INPUT name=x>", id="input"),
+        pytest.param(b"<script>x = 1</script>", id="script"),
+        pytest.param(b"<HTML><body>x</body></html>", id="html"),
+    ],
+)
+def test_each_marker_alone_claims_a_pack(tmp_path: Path, markup: bytes) -> None:
+    """Any one of the four markers, in any case, is enough: a pack holding only a script, or only
+    a page skeleton, is still web markup.
+
+    MUTATION (verified RED): keep only one marker -> the other three; match the markup
+    case-sensitively -> form, input, html."""
+    raw = lzma.compress(markup, format=lzma.FORMAT_XZ)
+    assert _detect_web_asset(_make_packed(tmp_path, "pages.xz", raw)) == "packed"
+
+
 @pytest.mark.parametrize(("name", "fmt"), _PACK_FORMATS)
 def test_a_truncated_pack_is_not_claimed(tmp_path: Path, name: str, fmt: int) -> None:
     """Half a stream already unpacks to the page's markup without reaching its end, so only the
@@ -1326,6 +1346,35 @@ def test_a_pack_over_the_unpack_limit_is_not_claimed(tmp_path: Path, name: str, 
     assert _detect_web_asset(_make_packed(tmp_path, name, raw)) is None
 
 
+def _zero_bomb(fmt: int, unpacked_mib: int) -> bytes:
+    """A small, complete stream that unpacks to markup and then ``unpacked_mib`` MiB of zeros,
+    built chunk by chunk so the test itself never holds the unpacked bytes."""
+    packer = lzma.LZMACompressor(format=fmt, preset=0)
+    zeros = bytes(1024 * 1024)
+    parts = [packer.compress(b"<form>")]
+    parts += [packer.compress(zeros) for _ in range(unpacked_mib)]
+    parts.append(packer.flush())
+    return b"".join(parts)
+
+
+@pytest.mark.parametrize(("name", "fmt"), _PACK_FORMATS)
+def test_a_pack_never_unpacks_far_past_the_limit(tmp_path: Path, name: str, fmt: int) -> None:
+    """A stream that unpacks to 128 MiB is refused with a memory peak bounded by the 32 MiB limit,
+    not by the stream: the limit must stop the unpacking, not only judge its length afterwards.
+    The bounded peak is about twice the limit (joining the output copies it once); unbounded, it
+    passes 256 MiB.
+
+    MUTATION (verified RED): lift ``max_length`` and keep the length check."""
+    f = _make_packed(tmp_path, name, _zero_bomb(fmt, 128))
+    tracemalloc.start()
+    try:
+        assert _detect_web_asset(f) is None
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 128 * 1024 * 1024
+
+
 def test_a_pack_is_ingested_as_one_asset(tmp_path: Path) -> None:
     """The endpoints and fields of the pages inside land on the pack's own ``file_id``, the
     endpoints with ``asset_type`` "packed".
@@ -1350,17 +1399,23 @@ def test_a_pack_is_ingested_as_one_asset(tmp_path: Path) -> None:
 
 
 def test_a_write_through_the_forms_collection_is_a_js_assign() -> None:
-    """``document.forms[<anything>].<name>.value`` assigned with = or += is a js_assign; a
-    comparison is not a write.
+    """``document.forms[<anything>].<name>.value`` assigned with = or += is a js_assign, in any
+    case; a comparison is not a write.
 
-    MUTATION (verified RED): drop the pattern; drop its ``(?!=)``; drop its ``+?``."""
+    MUTATION (verified RED): drop the pattern; drop its ``(?!=)``; drop its ``+?``; match it
+    case-sensitively."""
     page = """
     document.forms[0].a.value = 1;
     document.forms[i].b.value += x;
     if (document.forms[0].c.value == 1) {}
     if (document.forms[0].d.value === 1) {}
+    Document.Forms[0].e.VALUE = 1;
     """
-    assert _extract_form_fields(page) == [("a", "js_assign"), ("b", "js_assign")]
+    assert _extract_form_fields(page) == [
+        ("a", "js_assign"),
+        ("b", "js_assign"),
+        ("e", "js_assign"),
+    ]
 
 
 @pytest.mark.parametrize(
