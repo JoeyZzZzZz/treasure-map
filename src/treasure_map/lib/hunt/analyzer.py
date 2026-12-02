@@ -266,8 +266,9 @@ def _load_helper_key_strings(
     helpers_by_binary: Mapping[int, SourceHelpers],
     stub_by_binary: Mapping[int, Mapping[int, str]] | None = None,
 ) -> dict[tuple[int, str], str]:
-    """Every ``&DAT_<addr>`` key passed to a value-getter helper, resolved to its text out of the
-    binary's loaded data blocks, keyed by ``(binary_id, lowercased address)``.
+    """Every ``&DAT_<addr>`` key passed to a value-getter helper or a library getter
+    (value_helpers.LIBRARY_GETTER_KEYS), resolved to its text out of the binary's loaded data
+    blocks, keyed by ``(binary_id, lowercased address)``.
 
     Done ONCE per run, before the candidate loop: the same key address is passed by many callers,
     and the block bytes are megabytes. An address in no initialized block is absent here rather

@@ -235,8 +235,12 @@ def _sanitizer_seen(callees: list[str], pseudocode: str, path: set[str]) -> list
 _METACHAR_SEARCHES = ("strchr", "strrchr", "strpbrk", "strspn", "strcspn")
 # How much of a check's text a guard_checks entry keeps.
 _GUARD_TEXT_LIMIT = 160
-# `t = strlen(...)`, with any cast before the call: the start of a one-hop length comparison.
-_STRLEN_ASSIGN_RE = re.compile(r"\b([A-Za-z_]\w*)\s*=\s*(?:\([^()]*\)\s*)*strlen\s*\(")
+# `t = strlen(...)`, with any cast before the call: the start of a one-hop length comparison. `t` is
+# a plain variable: a field or a dereference (`p->len = strlen(x)`) is not followed, since its name
+# alone does not say which object a later comparison reads.
+_STRLEN_ASSIGN_RE = re.compile(
+    r"(?<![\w.>*])([A-Za-z_]\w*)\s*=(?!=)\s*(?:\([^()]*\)\s*)*strlen\s*\("
+)
 
 
 def _clip(text: str) -> str:
@@ -249,12 +253,17 @@ def _touches(args: list[str], path: set[str]) -> bool:
 
 
 def _length_comparison(pseudocode: str, var: str, start: int) -> str | None:
-    """The first line after ``start`` that compares ``var`` (<, <=, >, >=, ==, !=), or None. A
-    shift (<< / >>), an assignment or a member arrow is not a comparison."""
+    """The first line after ``start``, and before ``var`` is assigned again, that compares ``var``
+    (<, <=, >, >=, ==, !=), or None. A shift (<< / >>), an assignment or a member arrow is not a
+    comparison. The search stops at the next assignment because the decompiler reuses a temporary
+    (``sVar1 = strlen(a); sVar1 = strlen(b); if (sVar1 < 32)``): the comparison is of the later
+    value only."""
     v = re.escape(var)
+    reassigned = re.compile(rf"(?<![\w.>*]){v}\s*=(?!=)").search(pseudocode, start)
+    end = reassigned.start() if reassigned is not None else len(pseudocode)
     m = re.compile(
         rf"\b{v}\b\s*(?:<=|>=|==|!=|<(?!<)|>(?!>))|(?:<=|>=|==|!=|(?<![<\-])<|(?<![>\-])>)\s*\b{v}\b"
-    ).search(pseudocode, start)
+    ).search(pseudocode, start, end)
     if m is None:
         return None
     line_start = pseudocode.rfind("\n", 0, m.start()) + 1

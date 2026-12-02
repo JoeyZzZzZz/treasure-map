@@ -654,7 +654,8 @@ def _library_getter_rows(
     (tcapi_get) gives a row only when both parts are literals: its ``key`` is the two joined, with
     ``prefix`` / ``name`` and both positions beside it."""
     rows: dict[tuple[str, str, str | None, int], dict[str, Any]] = {}
-    stubbed = set(stub_names.values()) if stub_names else set()
+    # A stub-rendered call prints as FUN_<addr>(...): only then is the stub table worth reading.
+    stubbed = set(stub_names.values()) if stub_names and "FUN_" in pseudocode else set()
     for name in sorted(LIBRARY_GETTER_KEYS):
         if name not in pseudocode and name not in stubbed:
             continue

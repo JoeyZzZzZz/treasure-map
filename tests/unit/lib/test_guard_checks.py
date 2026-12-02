@@ -74,6 +74,27 @@ def test_a_shift_or_an_unused_length_is_no_comparison() -> None:
     assert _guard_checks(body, {"p"}) == []
 
 
+def test_a_reused_temporary_compares_only_its_later_length() -> None:
+    """``sVar1 = strlen(a); sVar1 = strlen(b); if (sVar1 < 32)``: the comparison is of b's length,
+    so it is recorded once, for b (on the path when b is), never for a. A field assigned from strlen
+    is not followed.
+
+    MUTATION (verified RED): search past the next assignment -> a gets the comparison too; follow a
+    field (``p->len``) -> a second entry."""
+    body = (
+        "void f(char *a, char *b, struct s *p) {\n  size_t sVar1;\n"
+        "  sVar1 = strlen(a);\n  sVar1 = strlen(b);\n  if (sVar1 < 0x20) {\n    g();\n  }\n"
+        "  p->len = strlen(a);\n  if (p->len < 4) {\n    g();\n  }\n}\n"
+    )
+    assert _guard_checks(body, {"b"}) == [
+        {
+            "kind": "length_compare",
+            "text": "sVar1 = strlen(b); ... if (sVar1 < 0x20) {",
+            "on_path": True,
+        }
+    ]
+
+
 def test_sanitizer_seen_is_unchanged_and_kept_apart() -> None:
     """The flow evidence carries both lists; sanitizer_seen is exactly the list it always was and
     holds no guard check.
