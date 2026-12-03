@@ -34,7 +34,7 @@ from treasure_map.lib.callsite_ref import (
 from treasure_map.lib.fmt_spec import arity as fmt_arity
 from treasure_map.lib.fmt_spec import conversions as fmt_conversions
 from treasure_map.lib.pattern.extractor_names import REGISTRY as _EXTRACTOR_NAMES
-from treasure_map.lib.pattern.sink_vocabulary import CMD, FMT_STRING, PATH_SINK
+from treasure_map.lib.pattern.sink_vocabulary import CMD, COPY, FMT_STRING, PATH_SINK
 from treasure_map.lib.query.nvram import (
     _RUN_SCOPE,
     _frontend_evidence,
@@ -820,6 +820,102 @@ def _writer_scoped_records(
     return _own_callsite_records(recs, sink_anchor, callsite_addr)
 
 
+def _copy_path_records(flow_evidence: Evidence) -> list[dict[str, Any]]:
+    """The candidate's stored ``copy_path_arg_provenance`` records: the def-use fact for a copy
+    call's SOURCE argument or a path call's path argument(s). The hunt writes only the candidate's
+    own call's records here; anything absent or unreadable is an empty list."""
+    data = _as_evidence(flow_evidence)
+    recs = data.get("copy_path_arg_provenance") if data is not None else None
+    return [r for r in recs if isinstance(r, dict)] if isinstance(recs, list) else []
+
+
+def _own_copy_path_records(
+    flow_evidence: Evidence, sink_anchor: str | None, *, callsite_addr: int | None
+) -> list[dict[str, Any]]:
+    """The copy / path source records of the candidate's OWN call — its anchored sink name AND its
+    callsite address — and nothing else. Stricter than ``_writer_scoped_records`` on purpose: with
+    no address that one scopes by sink name, while these records NAME A KEY, and a key read off
+    another call to the same sink in the same function would raise this candidate on a fact about
+    a different copy. No address, or no record of its own: an empty list, and the reading is left
+    exactly as it is without the field."""
+    if not sink_anchor or callsite_addr is None:
+        return []
+    return _own_callsite_records(_copy_path_records(flow_evidence), sink_anchor, callsite_addr)
+
+
+def _copy_path_settable_keys(
+    conn: sqlite3.Connection,
+    flow_evidence: Evidence,
+    sink_anchor: str | None,
+    wrapper_names: frozenset[str],
+    *,
+    callsite_addr: int | None,
+) -> tuple[list[str], list[str]]:
+    """``(proven, likely)``: the keys in the candidate's own copy / path source records that are
+    web-settable (``yes``, the SaTC cross) and those that are only ``likely`` (a router_defaults
+    member read from nvram). The same sources and the same two key readers as the command / format
+    steps (``_judged_sources``, ``_source_web_settable_key``, ``_nvram_key_from_source``), so a key
+    counts here exactly when it would count there. Order-preserving, deduped."""
+    proven: list[str] = []
+    likely: list[str] = []
+    for rec in _own_copy_path_records(flow_evidence, sink_anchor, callsite_addr=callsite_addr):
+        prov = rec.get("provenance")
+        prov = prov if isinstance(prov, dict) else {}
+        for source in _judged_sources(prov):
+            key = _source_web_settable_key(conn, source)
+            if key and key not in proven:
+                proven.append(key)
+            nv = _nvram_key_from_source(source, wrapper_names)
+            if nv and nv not in likely and _web_settable(conn, nv).get("web_settable") == "likely":
+                likely.append(nv)
+    return proven, likely
+
+
+def _copy_path_controllability(
+    conn: sqlite3.Connection,
+    flow_evidence: Evidence,
+    sink_anchor: str | None,
+    wrapper_names: frozenset[str],
+    *,
+    callsite_addr: int | None,
+) -> Dimension | None:
+    """The promote-only reading from a copy / path candidate's own source records, or None.
+
+    ``proven:controllable`` when a web-settable key reaches the copied source / the path argument,
+    ``likely:controllable`` when only a router_defaults key read from nvram does; None for anything
+    else (a constant, a parameter, an unresolved or multiple source), and the caller reads on as it
+    would without the field. It never returns a constant: a copy's danger is its length, so where
+    its bytes come from cannot show it safe, and a path's constant reading has its own exits."""
+    proven, likely = _copy_path_settable_keys(
+        conn, flow_evidence, sink_anchor, wrapper_names, callsite_addr=callsite_addr
+    )
+    if not proven and not likely:
+        return None
+    where = "the copied source" if sink_anchor in COPY else "the path argument"
+    if proven:
+        return Dimension(
+            "controllability",
+            "proven",
+            "controllable",
+            f"copy_path_arg_provenance: web-settable key '{proven[0]}' reaches {where}",
+            "PROVEN controllable: a user-settable source (SaTC front-end x back-end cross) reaches "
+            f"{where} of this call, by its own def-use record (get_sink_provenance shows it). "
+            "Read only where nothing proved the call constant: it raises an unknown or optimistic "
+            "reading, never overrides a constant one",
+        )
+    return Dimension(
+        "controllability",
+        "likely",
+        "controllable",
+        f"copy_path_arg_provenance: nvram key '{likely[0]}' (a router_defaults member) reaches "
+        f"{where}",
+        "LIKELY controllable: an nvram key read into "
+        f"{where} of this call is a router_defaults member — an optimistic web-settable signal, "
+        "not a proven SaTC cross; it may be a read-only internal default. Read only where nothing "
+        "proved the call constant",
+    )
+
+
 def _verdict_from_provenance(
     conn: sqlite3.Connection,
     flow_evidence: Evidence,
@@ -849,11 +945,12 @@ def _verdict_from_provenance(
     return None
 
 
-# The sinks the extractor builds a def-use record for. ExportFunctions computes one
-# sink_arg_provenance record per COMMAND / FORMAT-STRING sink call and nothing else, so this set is
-# a mirror of that lexicon. A copy sink (strcpy/memcpy/…) or a path sink (fopen/…) never gets a
-# record, which means "no record for this sink" says NOTHING about them — it only says def-use does
-# not cover that sink class.
+# The sinks the extractor builds a sink_arg_provenance record for. ExportFunctions computes one
+# record per COMMAND / FORMAT-STRING sink call and nothing else, so this set is a mirror of that
+# lexicon. A copy sink (strcpy/memcpy/…) or a path sink (fopen/…) never gets one, which means "no
+# record for this sink" says NOTHING about them — it only says that list does not cover that sink
+# class. (Their own source records live in a separate field, copy_path_arg_provenance, which only
+# the promote-only step reads.)
 _DEF_USE_SINKS: frozenset[str] = CMD | FMT_STRING
 
 
@@ -1101,6 +1198,46 @@ def _sink_provenance_summary(
     return tuple(out)
 
 
+def _copy_path_provenance_summary(
+    flow_evidence: Evidence, *, sink_anchor: str | None, callsite_addr: int | None
+) -> tuple[dict[str, Any], ...]:
+    """Compact summary of the candidate's OWN copy / path source records (the copied source, or
+    each path argument): one dict per record with arg_record_idx / sink / sink_addr / arg_idx /
+    arg_role / kind / resolved and, where the record has them, the writer counts and the nearest
+    dominating writer. The full record is ``get_sink_provenance``'s ``copy_path_records``.
+
+    Scoped exactly as the promote-only controllability step reads them (sink name AND callsite
+    address), so a candidate raised by such a record always finds it here, and never sees a record
+    of another call. Empty for a candidate with no address or no record of its own. One call has at
+    most a few records (two for rename / renameat), so nothing here is withheld for size."""
+    out: list[dict[str, Any]] = []
+    for rec in _own_copy_path_records(flow_evidence, sink_anchor, callsite_addr=callsite_addr):
+        prov = rec.get("provenance")
+        prov = prov if isinstance(prov, dict) else {}
+        kind = prov.get("kind", "unknown")
+        summary: dict[str, Any] = {
+            "arg_record_idx": rec.get("arg_record_idx"),
+            "sink": rec.get("sink"),
+            "sink_addr": rec.get("sink_addr"),
+            "arg_idx": rec.get("arg_idx"),
+            "arg_role": rec.get("arg_role"),
+            "kind": kind,
+            # an honest boundary marker, never a downweight or a "safe" verdict
+            "resolved": kind not in ("indirect_unresolved", "unresolved"),
+        }
+        if "writer_count" in prov:
+            summary["writer_count"] = prov.get("writer_count")
+        writers = prov.get("writers")
+        if isinstance(writers, list):
+            summary["dominating_writer_count"] = sum(
+                1 for w in writers if isinstance(w, dict) and w.get("dominates_sink")
+            )
+        if prov.get("nearest_dominating_writer"):
+            summary["nearest_dominating_writer"] = prov.get("nearest_dominating_writer")
+        out.append(summary)
+    return tuple(out)
+
+
 def _fmt_arity(fmt: str) -> int:
     """Number of arguments a printf-style format string consumes.
 
@@ -1188,7 +1325,12 @@ def get_sink_provenance(
     The response also carries a ``source_origin`` companion — the origin fragments behind the sink
     value. It is scoped to the candidate's OWN anchored sink and is therefore identical for every
     ``sink_idx``: the per-sink def-use detail lives in ``records``, while the candidate-level origin
-    sits beside them, and never belongs to a sibling sink."""
+    sits beside them, and never belongs to a sibling sink.
+
+    A copy or path candidate's OWN source records (the copied source, the path argument(s): sink
+    name AND callsite address) come in ``copy_path_records`` in the every-record mode; ``records``
+    is then usually empty, since the command / format list never holds a copy or path call. A
+    candidate with neither list is reported ``no_sink_provenance``."""
     row = conn.execute(
         "SELECT flow_evidence, sink_anchor, source_run_id FROM instance WHERE evidence_ref = ? "
         "ORDER BY instance_id LIMIT 1",
@@ -1197,10 +1339,14 @@ def get_sink_provenance(
     if row is None:
         return {"evidence_ref": evidence_ref, "found": False, "note": "no_such_evidence_ref"}
     records = _sink_provenance_records(row[0])
-    if not records:
-        return {"evidence_ref": evidence_ref, "found": False, "note": "no_sink_provenance"}
     sink_anchor = row[1]
     callsite_addr = callsite_abs_addr(evidence_ref)
+    # A copy / path candidate's own source records (the copied source, the path argument). The old
+    # list is always empty for such a candidate, so returning on it alone would hide the record a
+    # promote-only reading was taken from.
+    copy_path = _own_copy_path_records(row[0], sink_anchor, callsite_addr=callsite_addr)
+    if not records and not copy_path:
+        return {"evidence_ref": evidence_ref, "found": False, "note": "no_sink_provenance"}
 
     # The record the candidate's dimensions are read from — for a command wrapper the call to the
     # wrapper, which callsite_addr cannot name. Used for the flag alone: source_origin below keeps
@@ -1241,6 +1387,11 @@ def get_sink_provenance(
             "records": [_marked(r) for r in page],
             "total_records": total,
         }
+        if copy_path:
+            # Only this call's own records (sink name AND address), never another call's.
+            out["copy_path_records"] = [
+                _present_record(r, dominating_only=dominating_only) for r in copy_path
+            ]
         if origin is not None:
             out["source_origin"] = origin
         return out
@@ -1892,6 +2043,14 @@ def _sanitizer_records(flow_evidence: Evidence) -> list[dict[str, Any]]:
     return [s for s in san if isinstance(s, dict)] if isinstance(san, list) else []
 
 
+def _guard_check_records(flow_evidence: Evidence) -> list[dict[str, Any]]:
+    """The stored flow_evidence.guard_checks list (the syntax of a function's own checks, kept
+    apart from sanitizer_seen); [] when absent or unparsable. Evidence only: no layer reads it."""
+    data = _as_evidence(flow_evidence)
+    checks = data.get("guard_checks") if data is not None else None
+    return [c for c in checks if isinstance(c, dict)] if isinstance(checks, list) else []
+
+
 # ── the seven map layers: each an honest three-state Dimension, never a verdict ──
 
 
@@ -1932,6 +2091,12 @@ def _controllability_reading(
          covers the case where the wrapper candidate's provenance is EMPTY rather than merely
          about other sinks — empty is the state the forwarded sink actually produces, so treating
          it as "nothing escaped" was reading a constant off never having looked.
+      3a. controllable (proven / likely) — a copy or path candidate's OWN source record (the
+         separate copy_path_arg_provenance field: the copied source, the path argument) carries a
+         web-settable / router_defaults key. PROMOTE ONLY: below both constant exits (a call proven
+         constant never reaches it; for a copy that proof is the length, which a settable source
+         does not change) and strictly scoped to the candidate's own call (name AND address; none
+         without an address). It never returns a constant.
       4. free (likely) — FALLBACK to the text-level source_kind=free_string, carried at state=likely
          (OPTIMISTIC, never proven — no positive evidence backs it, only the absence of a narrowing
          signal). This is the ONLY path that keeps a provenance-SHALLOW legit argv-free candidate (a
@@ -1962,8 +2127,9 @@ def _controllability_reading(
     # `prov_verdict is None` is exactly the state to refuse: a controllable verdict already
     # returned above, and an all-constant one returns "const", so None with records present means
     # at least one record came back unknown. Empty records leave this False, which keeps every
-    # candidate the def-use pass does not cover (copy and path sinks get no record at all) reading
-    # exactly as before — the fix narrows nothing that was sound.
+    # candidate the def-use pass does not cover (copy and path sinks get no sink_arg_provenance
+    # record; their own source records ride a separate field only step 3a reads) reading exactly
+    # as before — the fix narrows nothing that was sound.
     has_unsafe_record = (
         bool(_scoped_records(flow_evidence, sink_anchor, callsite_addr=callsite_addr))
         and prov_verdict is None
@@ -2051,6 +2217,17 @@ def _controllability_reading(
             "the provenance COMPLETE — a record that exists but was internally truncated is a "
             "deeper gap",
         )
+    # ★ COPY / PATH SOURCE FACTS — promote only. Placed BELOW both constant exits, so a candidate
+    # already proven constant has returned and is never floated up by it (for a copy the constant
+    # proof is the length, which a settable source does not change), and ABOVE the free_string
+    # fallback, so an optimistic 'free' with a settable key behind it is raised. Its records sit in
+    # their own field, which none of the readers above sees: they can neither lift
+    # has_unsafe_record nor enter a constant exit.
+    copy_path = _copy_path_controllability(
+        conn, flow_evidence, sink_anchor, wrapper_names, callsite_addr=callsite_addr
+    )
+    if copy_path is not None:
+        return copy_path
     if source_kind == "free_string":
         return Dimension(
             "controllability",
@@ -2659,8 +2836,9 @@ def _dim_completeness(function_origin: str | None) -> Dimension:
 
 def _source_key_rows(flow_evidence: Evidence) -> tuple[dict[str, Any], ...]:
     """The stored ``source_keys`` rows — which KEYS this function asks its binary's own value
-    getters for (``{key, key_origin, accessor, hops}``; a ``data_ref`` key whose bytes did not
-    resolve carries ``key: None`` and its ``address``).
+    getters, and the known library getters (value_helpers.LIBRARY_GETTER_KEYS), for (``{key,
+    key_origin, accessor, hops}``; a ``data_ref`` key whose bytes did not resolve carries ``key:
+    None`` and its ``address``).
 
     () covers every case a reader cannot tell apart from the stored row: the function calls no such
     getter, it passes one no literal key, and a candidate hunted before the key existed. So an
@@ -2728,7 +2906,10 @@ def _dim_source(
 # forces its layer to '?' rather than letting the empty value it returned read as a confident
 # "checked, found none". Keyed by the extractor's detector name (see the analysis detector_errors
 # list); a name not listed here has no mapped layer and marks nothing. 'listing' feeds
-# get_disassembly only (no triage layer), so it is intentionally absent.
+# get_disassembly only (no triage layer), so it is intentionally absent. 'copy_path_provenance' is
+# absent on purpose: its records only ever RAISE a copy / path candidate, so a detector that threw
+# leaves the reading exactly as it was without them; mapping it would turn a copy's length-proven
+# 'constant' into '?' and float it up, which nothing its records say supports.
 _DETECTOR_DIMENSIONS: dict[str, tuple[str, ...]] = {
     "sink_provenance": ("controllability",),
     "nvram_ops": ("source_writability",),
@@ -2890,7 +3071,8 @@ def _candidate_in_run(
     callsite_addr = callsite_abs_addr(row["evidence_ref"])
     # The resolved nvram key for the source_writability layer: a recognized nvram accessor — a
     # direct getter (NVRAM_GETTERS) OR an analyzer thin wrapper (wrapper_names) — first, else the
-    # first web-settable key the verdict found reaching the sink. Wrapper-aware so a key read
+    # first web-settable key the verdict found reaching the sink, else, for a copy / path candidate,
+    # the key in its own source record. Wrapper-aware so a key read
     # through a shared accessor (the common case) still shows in source_writability and the
     # nvram-source view, coherent with the controllability reading.
     nvram_key = _nvram_source_key(fe, wrapper_names, sink_anchor, callsite_addr=callsite_addr)
@@ -2899,6 +3081,15 @@ def _candidate_in_run(
             conn, fe, sink_anchor, callsite_addr=callsite_addr
         )
         nvram_key = web_keys[0] if web_keys else None
+    if nvram_key is None and sink_anchor in COPY | PATH_SINK:
+        # A copy / path candidate: the key its OWN source record carries (the record the
+        # promote-only controllability step reads, same scope), so source_writability and the
+        # nvram-source view name the key controllability names. Neither enters the sort.
+        proven, likely = _copy_path_settable_keys(
+            conn, fe, sink_anchor, wrapper_names, callsite_addr=callsite_addr
+        )
+        found = proven or likely
+        nvram_key = found[0] if found else None
     # ★ Reachability lead (iron-law-safe): is this candidate's function the callee of a string-keyed
     # edge (a strcmp ladder / static table gates it behind an attacker-influenceable key)? This
     # ANNOTATES the reachability note with the key lead; it NEVER flips reachability to proven —
@@ -3684,6 +3875,12 @@ class CandidateExplanation:
     # ``get_sink_provenance`` so a many-sink candidate never overruns the token budget. A surfaced
     # fact only; nothing here feeds recall or a grade.
     sink_arg_provenance_summary: tuple[dict[str, Any], ...]
+    # The same def-use fact for a copy candidate's copied SOURCE or a path candidate's path
+    # argument(s): its OWN call's records only (sink name AND callsite address; empty with no
+    # address). Kept apart from sink_arg_provenance_summary, whose entries keep their shape. A
+    # promote-only controllability reading taken from such a record finds it here; see
+    # ``_copy_path_provenance_summary`` and ``get_sink_provenance``'s ``copy_path_records``.
+    copy_path_provenance_summary: tuple[dict[str, Any], ...]
     # Where the sink value came FROM, as far as the analysis resolved it — the dispatch key that
     # routes here, the nvram accessor that produced it, the call it came back from. Derived at read
     # time from fragments the lower layers already recovered and nobody handed on; None when none
@@ -4066,6 +4263,11 @@ def _explain_in_run(
             _row_get(row, "flow_evidence"),
             sink_anchor=_row_get(row, "sink_anchor"),
             callsite_addr=_own_record_addr(evidence_ref),
+        ),
+        copy_path_provenance_summary=_copy_path_provenance_summary(
+            _row_get(row, "flow_evidence"),
+            sink_anchor=_row_get(row, "sink_anchor"),
+            callsite_addr=callsite_addr,
         ),
         source_origin=source_origin(
             conn,

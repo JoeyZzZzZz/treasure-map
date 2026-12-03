@@ -1365,6 +1365,7 @@ def _render_explain(ex: CandidateExplanation, *, as_json: bool) -> None:
                         "binary_path": c.binary_path,
                     },
                     "sink_arg_provenance_summary": list(ex.sink_arg_provenance_summary),
+                    "copy_path_provenance_summary": list(ex.copy_path_provenance_summary),
                     "claims_does": list(ex.claims_does),
                     "claims_does_not": list(ex.claims_does_not),
                     "verify": list(ex.verify_steps),
@@ -1434,6 +1435,19 @@ def _render_explain(ex: CandidateExplanation, *, as_json: bool) -> None:
             click.echo(
                 f"  [{sp.get('sink_idx')}] {sp.get('sink') or '?'}@{sp.get('sink_addr') or '?'} "
                 f"kind={sp.get('kind')}{extra}{mark}"
+            )
+
+    if ex.copy_path_provenance_summary:
+        click.echo(
+            "\ncopy/path source provenance (this call's own records; get_sink_provenance for "
+            "full detail):"
+        )
+        for cp in ex.copy_path_provenance_summary:
+            mark = "" if cp.get("resolved") else "   [unresolved — a boundary, not 'safe']"
+            click.echo(
+                f"  [{cp.get('arg_record_idx')}] {cp.get('sink') or '?'}"
+                f"@{cp.get('sink_addr') or '?'} arg{cp.get('arg_idx')} ({cp.get('arg_role')}) "
+                f"kind={cp.get('kind')}{mark}"
             )
 
     click.echo("\ncaveats (honest but low-resolution — do not read the map as complete):")

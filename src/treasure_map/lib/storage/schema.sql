@@ -192,6 +192,13 @@ CREATE TABLE IF NOT EXISTS functions (
     -- analysis.db is wipe-and-rebuild, so this rides with the function here and is merged into the
     -- atlas instance's flow_evidence at hunt time (the persistent home). Empty '[]' when none.
     sink_provenance TEXT    DEFAULT '[]',
+    -- copy_path_arg_provenance: the same def-use fact for each copy call's SOURCE argument and each
+    -- path call's path argument(s) in this function (JSON array, one record per argument, numbered
+    -- by its own arg_record_idx; see ExportFunctions.buildCopyPathProvenance). Kept apart from
+    -- sink_provenance so the command / format records and their sink_idx never change. TRANSPORT
+    -- column like sink_provenance: the hunt copies a copy / path candidate's OWN record into its
+    -- flow_evidence. Empty '[]' when none.
+    copy_path_provenance TEXT DEFAULT '[]',
     -- call-token bridge transport (wipe-and-rebuild with the function, consumed at hunt time):
     -- call_tokens: JSON [{call_token,token_addr,op_addr,opcode,text_off,line}] — every function-name
     -- token in the decompiler's C markup, giving each textual call BOTH its own address and the

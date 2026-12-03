@@ -2651,6 +2651,8 @@ def test_cmd_candidate_carries_flow_evidence(tmp_path: Path) -> None:
         "source_kind",
         "flow_path",
         "sanitizer_seen",
+        # the syntax of the function's own checks, a list of its own beside sanitizer_seen
+        "guard_checks",
         "entry_reach",
         "trace_boundary",
         # Ghidra def-use provenance merged in. Empty [] here: the synthetic function

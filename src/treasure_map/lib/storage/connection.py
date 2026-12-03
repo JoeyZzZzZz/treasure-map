@@ -38,6 +38,9 @@ _ADDED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     # sink_arg_provenance transport column; back-fills as '[]' on DBs built before it existed so
     # ghidra_ingest can write it without "no column named sink_provenance". Must match schema.sql.
     ("functions", "sink_provenance", "TEXT DEFAULT '[]'"),
+    # copy_path_arg_provenance transport column (copy sources and path arguments); back-fills '[]'
+    # on older DBs so ghidra_ingest can write it. Must match schema.sql.
+    ("functions", "copy_path_provenance", "TEXT DEFAULT '[]'"),
     # nvram_ops transport column (per-function nvram read/write ops); back-fills '[]' on older
     # DBs so ghidra_ingest can write it without "no column named nvram_ops". Must match schema.sql.
     ("functions", "nvram_ops", "TEXT DEFAULT '[]'"),

@@ -14,6 +14,12 @@ Hard rules (do not relax):
   sink's flow path. Coverage is ALWAYS reported as ``unjudged`` — a single static read cannot
   decide that a sanitizer covers a path (the same sanitizer can guard one branch and miss
   another), so it must not claim to.
+- `guard_checks` records the SYNTAX of a check a function may use as its own guard — a search of
+  a string for given characters (strchr / strrchr / strpbrk / strspn / strcspn), or a length
+  taken with strlen and then compared — with the call's text and whether it touches the sink's
+  path. A separate list beside `sanitizer_seen` (which stays byte-for-byte what it was), and the
+  same rule: it never decides coverage and never feeds the filtering layer, a score or a verdict.
+  A per-character filtering loop is not recognised at all (there is no shape to read it by).
 - `source_kind` classifies the source mechanism (charset_safe / free_string / unknown); it is
   NOT a safety verdict.
 - `entry_reach` lists the call sites found; "no site found" is reported as ``unknown``, never as
@@ -225,6 +231,99 @@ def _sanitizer_seen(callees: list[str], pseudocode: str, path: set[str]) -> list
     return seen
 
 
+# Library calls that search a string for given characters: the shape of a metacharacter check.
+_METACHAR_SEARCHES = ("strchr", "strrchr", "strpbrk", "strspn", "strcspn")
+# How much of a check's text a guard_checks entry keeps.
+_GUARD_TEXT_LIMIT = 160
+# `t = strlen(...)`, with any cast before the call: the start of a one-hop length comparison. `t` is
+# a plain variable: a field or a dereference (`p->len = strlen(x)`) is not followed, since its name
+# alone does not say which object a later comparison reads.
+_STRLEN_ASSIGN_RE = re.compile(
+    r"(?<![\w.>*])([A-Za-z_]\w*)\s*=(?!=)\s*(?:\([^()]*\)\s*)*strlen\s*\("
+)
+
+
+def _clip(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= _GUARD_TEXT_LIMIT else text[: _GUARD_TEXT_LIMIT - 3] + "..."
+
+
+def _touches(args: list[str], path: set[str]) -> bool:
+    return any(re.search(rf"\b{re.escape(var)}\b", a) for a in args for var in path)
+
+
+def _length_comparison(pseudocode: str, var: str, start: int) -> str | None:
+    """The first line after ``start``, and before ``var`` is assigned again, that compares ``var``
+    (<, <=, >, >=, ==, !=), or None. A shift (<< / >>), an assignment or a member arrow is not a
+    comparison. The search stops at the next assignment because the decompiler reuses a temporary
+    (``sVar1 = strlen(a); sVar1 = strlen(b); if (sVar1 < 32)``): the comparison is of the later
+    value only."""
+    v = re.escape(var)
+    reassigned = re.compile(rf"(?<![\w.>*]){v}\s*=(?!=)").search(pseudocode, start)
+    end = reassigned.start() if reassigned is not None else len(pseudocode)
+    m = re.compile(
+        rf"\b{v}\b\s*(?:<=|>=|==|!=|<(?!<)|>(?!>))|(?:<=|>=|==|!=|(?<![<\-])<|(?<![>\-])>)\s*\b{v}\b"
+    ).search(pseudocode, start, end)
+    if m is None:
+        return None
+    line_start = pseudocode.rfind("\n", 0, m.start()) + 1
+    line_end = pseudocode.find("\n", m.end())
+    return pseudocode[line_start : line_end if line_end >= 0 else len(pseudocode)]
+
+
+def _guard_checks(pseudocode: str, path: set[str]) -> list[dict[str, Any]]:
+    """The syntax of a function's own checks, each ``{kind, text, on_path}``, in text order.
+
+    ``metachar_search``: a call to one of _METACHAR_SEARCHES. ``length_compare``: ``t =
+    strlen(x)`` followed by a comparison of ``t`` — ONE hop, because the decompiler almost always
+    assigns strlen's result to a temporary first; the two lines are the text. ``on_path`` is
+    ``_sanitizer_seen``'s test: a variable of the sink's path appears among the call's arguments.
+
+    Syntax only: whether the check covers the path, rejects the right characters or the right
+    lengths, or runs before the sink is not read. Never a coverage claim and never a filtering
+    input; a per-character filtering loop is not recognised at all."""
+    found: list[tuple[int, dict[str, Any]]] = []
+    for name in _METACHAR_SEARCHES:
+        if name not in pseudocode:
+            continue
+        for off in call_offsets(pseudocode, name):
+            args = call_args_at(pseudocode, off)
+            if args is None:
+                continue
+            text = f"{name}({', '.join(a.strip() for a in args)})"
+            found.append(
+                (
+                    off,
+                    {
+                        "kind": "metachar_search",
+                        "text": _clip(text),
+                        "on_path": _touches(args, path),
+                    },
+                )
+            )
+    if "strlen" in pseudocode:
+        for m in _STRLEN_ASSIGN_RE.finditer(pseudocode):
+            args = call_args_at(pseudocode, m.end() - 1)
+            if args is None:
+                continue
+            close = pseudocode.find(";", m.end())
+            compare = _length_comparison(pseudocode, m.group(1), close if close >= 0 else m.end())
+            if compare is None:
+                continue
+            assign = pseudocode[m.start() : close + 1 if close >= 0 else m.end()]
+            found.append(
+                (
+                    m.start(),
+                    {
+                        "kind": "length_compare",
+                        "text": _clip(f"{assign} ... {compare.strip()}"),
+                        "on_path": _touches(args, path),
+                    },
+                )
+            )
+    return [entry for _off, entry in sorted(found, key=lambda e: e[0])]
+
+
 # Forms whose value is read through memory this function's text does not show the writer of.
 _LOADED_FORMS = frozenset({"load", "const_addr"})
 
@@ -371,6 +470,7 @@ def build_flow_evidence(
         "source_kind": source_kind,
         "flow_path": flow_path,
         "sanitizer_seen": _sanitizer_seen(callees, pseudocode, path),
+        "guard_checks": _guard_checks(pseudocode, path),
         "entry_reach": {
             "status": "found" if entry_sites else "unknown",
             "sites": entry_sites or [],

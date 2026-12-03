@@ -16,6 +16,14 @@
 # nvram      nvram accessor; op = read/write/commit/getall                op (+ key_idx for read/write)
 # tokenizer  splits a string into tokens                                  -
 # forward_cmd shell-running sink whose first argument IS the command     -
+# sink_copy  copy sink; key_idx = the SOURCE argument (the bytes copied)   key_idx
+# sink_path  path sink; key_idx = the path argument; name_idx = a second   key_idx
+#            path argument of the same call (rename, renameat), else empty
+#
+# sink_copy and sink_path name the argument the extractor records a SOURCE FACT for (where its value
+# comes from). For a path sink that is also its danger argument. For a copy it is NOT: a copy's
+# danger is its LENGTH, so a record at the source position may only ever RAISE a candidate (a
+# settable key in the copied bytes) and must never be read as proof that a copy is constant or safe.
 #
 # nvram columns: key_idx = the key argument (-1 for whole-store ops); name_idx = the name half of a
 # composite prefix+name key (-1 otherwise); val_idx = the written value (-1 for reads and key-only
@@ -89,6 +97,40 @@ sscanf	tokenizer
 system	forward_cmd
 popen	forward_cmd
 doSystem	forward_cmd
+strcpy	sink_copy		1
+strncpy	sink_copy		1
+wcscpy	sink_copy		1
+memcpy	sink_copy		1
+memmove	sink_copy		1
+mempcpy	sink_copy		1
+wmemcpy	sink_copy		1
+stpcpy	sink_copy		1
+stpncpy	sink_copy		1
+__memcpy_chk	sink_copy		1
+__memmove_chk	sink_copy		1
+__mempcpy_chk	sink_copy		1
+__strcpy_chk	sink_copy		1
+__strncpy_chk	sink_copy		1
+__stpcpy_chk	sink_copy		1
+__stpncpy_chk	sink_copy		1
+fopen	sink_path		0	
+fopen64	sink_path		0	
+freopen	sink_path		0	
+freopen64	sink_path		0	
+open	sink_path		0	
+open64	sink_path		0	
+openat	sink_path		1					arg0 is the directory descriptor
+openat64	sink_path		1					arg0 is the directory descriptor
+creat	sink_path		0	
+unlink	sink_path		0	
+unlinkat	sink_path		1					arg0 is the directory descriptor
+remove	sink_path		0	
+rename	sink_path		0	1				(old, new): both are paths
+renameat	sink_path		1	3				(olddirfd, old, newdirfd, new): both paths
+mkdir	sink_path		0	
+rmdir	sink_path		0	
+opendir	sink_path		0	
+truncate64	sink_path		0	
 nvram_get	nvram	read	0	-1	-1		true
 nvram_get_int	nvram	read	0	-1	-1		true
 nvram_default_get	nvram	read	0	-1	-1		true

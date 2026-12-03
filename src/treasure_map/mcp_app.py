@@ -2418,7 +2418,10 @@ def make_tools(
         leaves out the form-field rows behind each source key (``form_field.rows_withheld`` says
         how many and how to read them), then withholds summary entries from the end back (never the
         flagged one) and names them in ``sink_arg_provenance_summary_withheld`` (count, sink_idx,
-        read_with). The layers are listed once, in ``dimensions``.
+        read_with). A copy or path candidate's own source records (the copied source, the path
+        argument) are in ``copy_path_provenance_summary``, never withheld (one call has a few);
+        get_sink_provenance returns them in full as ``copy_path_records``. The layers are listed
+        once, in ``dimensions``.
 
         Returns a not-found record when no instance carries ``evidence_ref`` (no fabrication).
         Echoes the canonical ``resolved_run`` + inline ``run_lineage``: a ref anchors ONE
@@ -2506,6 +2509,11 @@ def make_tools(
         that is this candidate's own callsite — the record its dimension readings come from — is
         flagged ``is_candidate_callsite: true``; the flag is absent entirely for a function-level
         anchor or a format/path wrapper (every other record stays exactly as before).
+
+        A copy or path candidate's OWN source records — the copied source, or each path argument,
+        of its own call (sink name AND callsite address) — come in ``copy_path_records`` when
+        ``sink_idx`` is omitted; ``records`` is then usually empty, since that list holds command
+        and format sinks only. A controllable reading taken from such a record is backed here.
 
         Without ``sink_idx`` the records come in pages: ``limit`` (1-200, default 100) records
         from ``offset`` (default 0), in their stored order, with ``total_records`` and

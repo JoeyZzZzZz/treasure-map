@@ -10,13 +10,14 @@ AXES (``sink_axes``, one object per side of a row): ``bound`` (the write length:
 ``size_flow``, the clamp shapes seen, ``trace_boundary``, ``format_string`` / ``objsize`` when the
 record has them), ``source`` (``source_kind``), ``flow_path`` (the sink argument and its one-hop
 sources, with ``trace_boundary``), ``sanitizer`` (the sanitizer-shaped calls seen, coverage always
-``unjudged``) and ``def_use`` (the sink argument provenance records of this call). An axis is given
-when the RECORD carries its field, whatever the sink class; the class only picks the reason an axis
-is not given (``unavailable``): ``no_evidence`` (no row, or no readable record), ``ambiguous_ref``
-(several rows share the ref and disagree on this axis), ``class_unknown``,
-``not_recorded_for_class`` (this class's records do not hold the field) or ``not_in_record`` (they
-do, this one does not). ``unavailable`` says the fact was not recorded or not single — never that
-the thing it would describe is absent.
+``unjudged``, and beside them the syntax of the function's own checks, ``guard_checks``: a character
+search or a strlen comparison, display only) and ``def_use`` (the sink argument provenance records
+of this call). An axis is given when the RECORD carries its field, whatever the sink class; the
+class only picks the reason an axis is not given (``unavailable``): ``no_evidence`` (no row, or no
+readable record), ``ambiguous_ref`` (several rows share the ref and disagree on this axis),
+``class_unknown``, ``not_recorded_for_class`` (this class's records do not hold the field) or
+``not_in_record`` (they do, this one does not). ``unavailable`` says the fact was not recorded or
+not single — never that the thing it would describe is absent.
 
 GUARD LINKS (``guard_links``, on a row with a B-side candidate): whether an introduced comparison's
 variable (lib/query/sameness's guard scan) is, BY NAME, the candidate's sink argument
@@ -45,6 +46,7 @@ from treasure_map.lib.query.triage import (
     _as_evidence,
     _flow_list,
     _flow_path_obj,
+    _guard_check_records,
     _sanitizer_records,
     _source_kind_from_evidence,
     _writer_scoped_records,
@@ -61,8 +63,9 @@ DECLARED_AXES: dict[str, tuple[str, ...]] = {
     "format": ("bound",),
 }
 UNKNOWN_CLASS = "unknown"
-# List fields of an axis (one_hop, clamp_seen, sanitizer.seen, def_use.records) are cut to this
-# many, with a ``*_total``; a guard link always reads the whole lists.
+# List fields of an axis (one_hop, clamp_seen, sanitizer.seen, sanitizer.guard_checks,
+# def_use.records) are cut to this many, with a ``*_total``; a guard link always reads the whole
+# lists.
 AXIS_LIST_LIMIT = 5
 # A def_use record's ``value`` is cut to this many characters (``value_len`` gives the length).
 VALUE_LIMIT = 200
@@ -256,6 +259,12 @@ def parse_row(ref: str, sink_anchor: str | None, flow_evidence: str | None) -> R
     if "sanitizer_seen" in fe:
         seen = _sanitizer_records(fe)
         axes["sanitizer"] = {"seen": seen[:AXIS_LIST_LIMIT], "seen_total": len(seen)}
+        if "guard_checks" in fe:
+            # The function's own checks, read only for display: the page is ranked before its
+            # axes are read, and sanitizer_seen above is unchanged.
+            checks = _guard_check_records(fe)
+            axes["sanitizer"]["guard_checks"] = checks[:AXIS_LIST_LIMIT]
+            axes["sanitizer"]["guard_checks_total"] = len(checks)
     if "sink_arg_provenance" in fe:
         axes["def_use"] = _def_use(fe, sink_anchor, ref)
     return RowAxes(True, axes, links)
