@@ -3796,8 +3796,9 @@ _READ_FACTS_DOES_NOT = (
     "found (a CGI or child process launched by a web server / inetd imports no listener; a launch "
     "by alias or runtime path names no `start_<name>`);",
     "read a form_field 'uncertain' as a 'no' — the collector under-counts by design: "
-    "not_in_collected_fields = the key is not among the editable fields it collected (hidden / "
-    "script-filled / non-[A-Za-z0-9_] names are not collected); naming_variant_only = only a "
+    "not_in_collected_fields = the key is not among the editable fields it collected (a hidden "
+    "field is collected only when a script fill of it is recognised; non-[A-Za-z0-9_] names are "
+    "not collected); naming_variant_only = only a "
     "`<key>_*` field matched; not_collected = no front-end fields were collected for this run; "
     "key_unresolved = the getter's key did not resolve.",
 )
@@ -3812,12 +3813,12 @@ def _form_field(
     """Is ``key`` one of the editable form fields the front-end collector found for ``run_id``?
 
     ``match`` is ``True`` or ``"uncertain"`` and never anything else: the collector under-counts by
-    design (hidden inputs, script-filled values and names outside ``[A-Za-z0-9_]`` are not
-    collected), so a key it did not find may still be settable from the page. A non-match says
-    which of the four cases it is in ``reason``; a match, or a naming-variant-only match, carries
-    the ``rows`` behind it. The same join ``web_settable`` reads (``_frontend_settable`` /
-    ``_frontend_evidence``). ``memo`` holds one explain's readings, so a key asked for twice is read
-    once."""
+    design (a hidden field is collected only when a script fill of it is recognised, and names
+    outside ``[A-Za-z0-9_]`` are not collected), so a key it did not find may still be settable
+    from the page. A non-match says which of the four cases it is in ``reason``; a match, or a
+    naming-variant-only match, carries the ``rows`` behind it. The same join ``web_settable`` reads
+    (``_frontend_settable`` / ``_frontend_evidence``). ``memo`` holds one explain's readings, so a
+    key asked for twice is read once."""
     if not isinstance(key, str) or not key:
         return {"match": "uncertain", "reason": "key_unresolved"}
     kept = memo.get((run_id, key))

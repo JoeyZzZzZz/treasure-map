@@ -241,8 +241,8 @@ def test_a_key_reads_one_of_the_five_shapes_and_never_false(
     tmp_path: Path, fields: list[tuple[str, str]], key: str, expected: dict[str, Any]
 ) -> None:
     """Each case reads exactly its shape: ``match`` True or "uncertain" (never False — the
-    collector misses hidden / script-filled fields), the reason as a short code, the rows with the
-    three fields only, the other run's field never counted.
+    collector misses a hidden field when no script fill of it is recognised), the reason as a short
+    code, the rows with the three fields only, the other run's field never counted.
 
     MUTATION (verified RED): write ``False`` for a collected-but-absent key -> collected_not_found
     RED; keep ``source_run_id`` / ``match_kind`` in the rows -> exact and variant RED; read the

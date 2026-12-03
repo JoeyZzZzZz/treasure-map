@@ -598,7 +598,7 @@ CREATE INDEX IF NOT EXISTS idx_credentials_type ON credentials(cred_type);
 CREATE TABLE IF NOT EXISTS web_endpoints (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     file_id     INTEGER NOT NULL,
-    asset_type  TEXT,                 -- subtype: html / js / cgi / php / asp / jsp / ...
+    asset_type  TEXT,                 -- subtype: html / js / cgi / php / asp / jsp / packed / ...
     method      TEXT,                 -- GET / POST / PUT / DELETE / NULL if not derivable
     path        TEXT,                 -- the endpoint path or URL (evidence)
     source      TEXT,                 -- fetch / xhr / axios / ajax / form / cgi_ref / literal
@@ -610,13 +610,18 @@ CREATE INDEX IF NOT EXISTS idx_web_endpoints_file ON web_endpoints(file_id);
 -- editable web form fields (WebAsset ingester sub-table; FK -> non_binary_files)
 -- SaTC front-end surface: the names of USER-EDITABLE form fields the firmware's own web assets
 -- expose (<input> non-hidden / <textarea> / <select> / a JS form-value assignment / an
--- nvram_char_to_ascii form-fill). field_keyword is the asset's OWN content (evidence), never
--- generated. A read-only round-trip field (<input type=hidden> populated from nvram_get, e.g. a
--- firmware-version echo) is DELIBERATELY excluded: it is displayed, not settable. Known boundary:
--- a hidden field a script fills and the form submits is collected only when the script writes it
--- as document.form.<name>.value (js_assign) or fills it with nvram_char_to_ascii (nvram_ascii);
--- filled any other way it is excluded with the read-only ones — an under-count, so web_settable
--- may read 'likely' / 'uncertain' for a key that is in fact settable, never 'no'. web_settable
+-- nvram_char_to_ascii form-fill / a hidden <input> a script fills / a {name:'x', value:...} object
+-- literal). field_keyword is the asset's OWN content (evidence), never generated. A hidden <input>
+-- is collected only when a script fill of it is recognised: document.form.<name>.value or
+-- document.forms[...].<name>.value (js_assign), nvram_char_to_ascii (nvram_ascii), a
+-- {name:'<name>', value:...} literal (js_name_value), or any other <object>.<name>.value write in
+-- the same asset (js_hidden_fill). Otherwise it is excluded as a read-only round-trip field (e.g. a
+-- firmware-version echo from nvram_get). Known boundaries: a hidden field filled any other way is
+-- excluded with the read-only ones — an under-count, so web_settable may read 'likely' /
+-- 'uncertain' for a key that is in fact settable, never 'no'; comments are not skipped;
+-- js_hidden_fill does not check that the form is saved, so a name that only matches a back-end key
+-- is collected too; and a packed asset is read as one asset, so a hidden input and the write that
+-- fills it may come from different pages. web_settable
 -- crosses these against the back-end nvram_key_flow constant keys to tell an editable web key from a
 -- read-only display key. NO rows for a run means the front-end was not collected (web_settable then
 -- reads 'uncertain', NEVER 'not settable' — the false-negative red line).
@@ -624,7 +629,8 @@ CREATE TABLE IF NOT EXISTS web_form_fields (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     file_id       INTEGER NOT NULL,
     field_keyword TEXT,                 -- editable form field name (the asset's OWN content)
-    source_rule   TEXT,                 -- input / textarea / select / js_assign / nvram_ascii
+    -- input / textarea / select / js_assign / nvram_ascii / js_hidden_fill / js_name_value
+    source_rule   TEXT,
     FOREIGN KEY(file_id) REFERENCES non_binary_files(id) ON DELETE CASCADE
 );
 
