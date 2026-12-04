@@ -20,12 +20,12 @@
     "url": "https://github.com/JoeyZzZzZz/treasure-map",
     "source": "github"
   },
-  "version": "0.2.1",
+  "version": "0.2.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "tmap-agents",
-      "version": "0.2.1",
+      "version": "0.2.2",
       "runtimeHint": "uvx",
       "packageArguments": [
         {

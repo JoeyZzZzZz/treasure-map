@@ -5,6 +5,128 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-03
+
+This release adds a review workflow for a single firmware scan, brings that workflow into version
+diffs for one-sided binaries, and expands the evidence available for candidates. The extraction
+pass changed, so upgrading from 0.2.1 requires a rescan that runs Ghidra again.
+
+### Highlights
+
+- **Review a single scan unit by unit.** The review tracks the required reads, shows pending
+  candidates by binary, and produces a paged hand-off when the must-read set is complete.
+- **New `tmap-scan-review` skill.** It guides an agent through the scan's required reads,
+  verdicts, and hand-off. `tmap init` installs it alongside `tmap-diff-review` for agents that
+  load skills from disk.
+- **Review one-sided binaries in context.** A binary that appears on only one side of a version
+  diff uses the review tiers of its own scan. The scan and diff share each candidate judgment.
+- **Read more web and call-site evidence.** Scans recognize packed web pages and more
+  script-filled form fields. Candidate explanations show where copy and file-path arguments come
+  from, along with relevant web form, network import, and launch-string evidence.
+
+### Upgrading from 0.2.1
+
+- Run `tmap update`, then preview the work with `tmap rescan --dry-run` and run `tmap rescan`.
+  **Ghidra runs again** because the extraction pass changed. Allow time for a full rescan on large
+  images.
+- After rescanning, use `tmap runs --diffs` to find stale diffs and rerun their pairs with
+  `tmap diff --before A --after B`. Revisit review judgments marked `needs_recheck`.
+- Run `tmap init` again to install the scan-review skill and refresh the diff-review skill.
+  Reconnect or restart your MCP client so it loads the current tools.
+
+### Added
+
+- `start_scan_review` hands out must-read units and reports coverage, including the second tier,
+  the remaining candidates, and named gaps. `get_scan_handoff` pages findings awaiting human
+  verification and lists inconclusive must-read candidates as open items.
+- `tmap review scan` can process both review tiers and split the work across workers.
+  `tmap review skill --scan` prints the bundled scan-review skill or installs it with `--install`.
+- The web scanner reads supported `.lzma` and `.xz` assets containing web markup and records their
+  endpoints and form fields. It also recognizes indexed forms, hidden fields filled by scripts,
+  and JavaScript name/value objects.
+- The extractor records argument provenance for copy and file-path calls. Explanations show
+  the record for the candidate's own call site, keys read by recognized library getters, and
+  observed guard checks. The diff's sanitizer view also shows the guard evidence.
+- `explain_candidate` cites matching form fields, network imports from the candidate's binary,
+  and launch strings and the functions that reference them.
+
+### Changed
+
+- One-sided diff reviews share the scan's candidate tiers and judgments. Their hand-offs include
+  recorded entry and call-site facts, and qualifying added or removed functions require a
+  judgment that describes those facts.
+- A copy or path candidate can read as controllable when its own call-site evidence traces a
+  settable NVRAM key. The same key is shown in the source-writability evidence.
+- MCP tool discovery sends smaller schemas. Candidate explanations return the dimension
+  evidence once, with the duplicate `candidate.dimensions` field removed.
+- The CLI reuses scan, hunt, and diff code stamps across processes. The human-readable
+  `tmap runs` skips per-function diff counts it does not display.
+- Both review skills ship as install-ready `SKILL.md` files. The READMEs document both skills
+  and show the MCP registry version and monthly download count.
+
+### Fixed
+
+- Scan coverage separates shard totals from whole-run totals. Both `annotate` and `promote`
+  apply the must-read checks, and verdicts recorded before the required read are flagged for
+  recheck.
+- One-sided review judgments are checked against the recorded entry facts. The hand-off names
+  every command callee in scope, including those with no argument provenance.
+- Command wrappers and copy or path candidates use their own call-site evidence. Proven and
+  likely readings use the same NVRAM source-key rules, and name matches stay within the run.
+- Length-check evidence follows the latest assignment to the temporary. Web form matching
+  takes linear time in the input size.
+
+### 亮点
+
+- **可以逐单元评审一次固件扫描。** 评审会跟踪必读项，按二进制列出尚未处理的候选，并在必读项完成后
+  生成分页交接。
+- **新增 `tmap-scan-review` skill。** 它指导 agent 完成扫描必读项、记录判断并生成交接。
+  对支持从磁盘加载 skill 的 agent，`tmap init` 会同时安装它和 `tmap-diff-review`。
+- **版本对比纳入单侧二进制的扫描评审。** 只出现在一侧的二进制沿用所属扫描的评审分层，同一候选的
+  判断在扫描和对比中共用。
+- **补充网页和调用点证据。** 扫描能识别压缩网页和更多由脚本填充的表单字段。候选解释会展示复制、
+  文件路径参数的来源，以及相关的表单、网络导入和启动字符串证据。
+
+### 从 0.2.1 升级
+
+- 运行 `tmap update`，然后用 `tmap rescan --dry-run` 查看计划，再运行 `tmap rescan`。提取流程已变，
+  **Ghidra 会重新运行**，大镜像需要为完整重扫预留时间。
+- 重扫后用 `tmap runs --diffs` 查看过期对比，对相应的版本对重跑 `tmap diff --before A --after B`。
+  复核标为 `needs_recheck` 的评审判断。
+- 再运行一次 `tmap init`，安装扫描评审 skill 并更新对比评审 skill。重连或重启 MCP 客户端以加载当前工具。
+
+### 新增
+
+- `start_scan_review` 分发必读单元，并报告第二层、剩余候选和已知缺口。`get_scan_handoff` 分页交接待人工
+  核验的发现，并将尚无定论的必读候选列为未决项。
+- `tmap review scan` 可以处理两个评审层级，并把工作分给多个 worker。`tmap review skill --scan` 输出
+  随包分发的扫描评审 skill，加上 `--install` 可将其安装。
+- 网页扫描支持含网页标记的 `.lzma` 和 `.xz` 资源，记录其中的端点和表单字段。也识别按索引访问的表单、
+  脚本填写的隐藏字段，以及 JavaScript 名称和值对象。
+- 提取器记录复制和文件路径调用的实参来源。候选解释展示自身调用点的记录、已识别库函数读取的 key，
+  以及观察到的防护检查。对比的 sanitizer 维度也展示这些检查证据。
+- `explain_candidate` 引用匹配的表单字段、候选所在二进制的网络导入，以及启动字符串和引用它们的函数。
+
+### 变更
+
+- 单侧二进制沿用扫描的候选分层和判断。交接包含已记录的入口与调用点事实，符合条件的单侧新增或移除
+  函数需要在判断中说明这些事实。
+- 复制或路径候选自身的调用点证据若追溯到可设置的 NVRAM key，可判为可控。来源可写性证据也会列出该 key。
+- MCP 工具发现返回更精简的 schema。候选解释只输出一份维度证据，移除了重复的
+  `candidate.dimensions` 字段。
+- CLI 跨进程复用扫描、hunt 和对比的代码指纹。面向人的 `tmap runs` 省去输出中用不到的逐函数对比计数。
+- 两个评审 skill 均以可直接安装的 `SKILL.md` 随包分发。README 说明了两个 skill，并展示 MCP Registry
+  的版本和每月下载量。
+
+### 修复
+
+- 扫描覆盖报告分开列出分片与整个 run 的计数。`annotate` 和 `promote` 都执行必读校验，先于必读操作
+  写入的判断会标记为待复核。
+- 单侧评审判断会与已记录的入口事实核对。交接列出范围内的每个命令被调函数，包括缺少参数来源记录的函数。
+- 命令包装器、复制和路径候选使用各自调用点的证据。确定和推测两种判读使用同一套 NVRAM 来源 key 规则，
+  名称匹配限定在候选所属的 run 内。
+- 长度检查证据使用临时变量的最新赋值。网页表单匹配的耗时随输入大小线性增长。
+
 ## [0.2.1] - 2026-11-24
 
 This release registers the MCP server with the official MCP registry, so a client can install it
